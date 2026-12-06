@@ -279,8 +279,22 @@ pub(crate) fn seed_disk_and_noted(
     let Some(dir) = super::blobs::dir() else {
         return;
     };
+    seed_disk_and_noted_into(dir, &DISK, &NOTED, keys, whole, shaders, shaders_whole, quads);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_disk_and_noted_into(
+    dir: &Path,
+    disk_slot: &Mutex<Option<Disk>>,
+    noted_slot: &Mutex<Option<Noted>>,
+    keys: HashSet<String>,
+    whole: u64,
+    shaders: HashSet<String>,
+    shaders_whole: u64,
+    quads: HashSet<String>,
+) {
     let drawn = read_key_file(dir, DRAWN_FILE);
-    let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut disk = disk_slot.lock().unwrap_or_else(|e| e.into_inner());
     if disk.is_none() {
         *disk = Some(Disk {
             keys: keys.clone(),
@@ -292,16 +306,18 @@ pub(crate) fn seed_disk_and_noted(
         });
     }
     drop(disk);
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut noted = noted_slot.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
+    // Filter against the on-disk sets (not `noted.*`, which already contains newly
+    // noted creations from this run before `seed_disk_and_noted` ran).
+    noted.fresh.retain(|(k, _)| !keys.contains(k));
     noted.keys.extend(keys);
-    noted.fresh.retain(|(k, _)| !noted.keys.contains(k));
+    noted.fresh_shaders.retain(|s| !shaders.contains(&s.hash));
     noted.shaders.extend(shaders);
-    noted.fresh_shaders.retain(|s| !noted.shaders.contains(&s.hash));
+    noted.fresh_quads.retain(|k| !quads.contains(k));
     noted.quads.extend(quads);
-    noted.fresh_quads.retain(|k| !noted.quads.contains(k));
+    noted.fresh_drawn.retain(|k| !drawn.contains(k));
     noted.drawn.extend(drawn);
-    noted.fresh_drawn.retain(|k| !noted.drawn.contains(k));
 }
 
 fn open_at(path: &Path, whole: u64) -> io::Result<File> {
@@ -962,6 +978,109 @@ mod tests {
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_disk_and_noted_retains_unlisted_fresh_entries_and_dedups_disk_entries() {
+        let dir = registration_tests::TestDir::new();
+        let disk_shader = super::super::shader("compute", b"seed-disk-shader");
+        let fresh_shader = super::super::shader("compute", b"seed-fresh-shader");
+
+        let mut disk_rec = Record::new(false);
+        disk_rec.shader(&disk_shader);
+        let disk_key = "disk-pipe".to_owned();
+
+        let mut fresh_rec = Record::new(false);
+        fresh_rec.shader(&fresh_shader);
+        let fresh_key = "fresh-pipe".to_owned();
+
+        // Case 1: empty disk catalog (first run) preserves every fresh entry noted so far.
+        let disk_slot = Mutex::new(None);
+        let noted_slot = Mutex::new(Some(Noted::default()));
+        {
+            let mut guard = noted_slot.lock().unwrap();
+            let n = guard.as_mut().unwrap();
+            n.note(&fresh_key, &fresh_rec, std::slice::from_ref(&fresh_shader));
+            n.quads.insert("fresh-quad".to_owned());
+            n.fresh_quads.push("fresh-quad".to_owned());
+            n.drawn.insert("fresh-drawn".to_owned());
+            n.fresh_drawn.push("fresh-drawn".to_owned());
+        }
+        seed_disk_and_noted_into(
+            &dir.0,
+            &disk_slot,
+            &noted_slot,
+            HashSet::new(),
+            0,
+            HashSet::new(),
+            0,
+            HashSet::new(),
+        );
+        {
+            let guard = noted_slot.lock().unwrap();
+            let n = guard.as_ref().unwrap();
+            assert_eq!(n.fresh.len(), 1);
+            assert_eq!(n.fresh[0].0, fresh_key);
+            assert_eq!(n.fresh_shaders.len(), 1);
+            assert_eq!(n.fresh_shaders[0].hash, fresh_shader.hash);
+            assert_eq!(n.fresh_quads, vec!["fresh-quad"]);
+            assert_eq!(n.fresh_drawn, vec!["fresh-drawn"]);
+        }
+
+        // Case 2: populated disk catalog prunes entries already on disk while keeping genuinely new ones.
+        std::fs::write(dir.0.join(DRAWN_FILE), "disk-drawn\n").unwrap();
+        let disk_slot2 = Mutex::new(None);
+        let noted_slot2 = Mutex::new(Some(Noted::default()));
+        {
+            let mut guard = noted_slot2.lock().unwrap();
+            let n = guard.as_mut().unwrap();
+            n.note(&disk_key, &disk_rec, std::slice::from_ref(&disk_shader));
+            n.note(&fresh_key, &fresh_rec, std::slice::from_ref(&fresh_shader));
+            for q in ["disk-quad", "fresh-quad"] {
+                if n.quads.insert(q.to_owned()) {
+                    n.fresh_quads.push(q.to_owned());
+                }
+            }
+            for d in ["disk-drawn", "fresh-drawn"] {
+                if n.drawn.insert(d.to_owned()) {
+                    n.fresh_drawn.push(d.to_owned());
+                }
+            }
+        }
+        seed_disk_and_noted_into(
+            &dir.0,
+            &disk_slot2,
+            &noted_slot2,
+            HashSet::from([disk_key.clone()]),
+            123,
+            HashSet::from([disk_shader.hash.clone()]),
+            456,
+            HashSet::from(["disk-quad".to_owned()]),
+        );
+        {
+            let guard = noted_slot2.lock().unwrap();
+            let n = guard.as_ref().unwrap();
+            assert_eq!(n.fresh.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), vec![fresh_key.as_str()]);
+            assert_eq!(
+                n.fresh_shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
+                vec![fresh_shader.hash.as_str()]
+            );
+            assert_eq!(n.fresh_quads, vec!["fresh-quad"]);
+            assert_eq!(n.fresh_drawn, vec!["fresh-drawn"]);
+            assert!(n.keys.contains(&disk_key) && n.keys.contains(&fresh_key));
+            assert!(n.shaders.contains(&disk_shader.hash) && n.shaders.contains(&fresh_shader.hash));
+            assert!(n.quads.contains("disk-quad") && n.quads.contains("fresh-quad"));
+            assert!(n.drawn.contains("disk-drawn") && n.drawn.contains("fresh-drawn"));
+        }
+        let d_guard = disk_slot2.lock().unwrap();
+        let seeded = d_guard.as_ref().unwrap();
+        assert_eq!(seeded.whole, 123);
+        assert_eq!(seeded.shaders_whole, 456);
+        assert!(seeded.keys.contains(&disk_key));
+        assert!(seeded.shaders.contains(&disk_shader.hash));
+        assert!(seeded.quads.contains("disk-quad"));
+        assert!(seeded.drawn.contains("disk-drawn"));
+        let _ = std::fs::remove_file(dir.0.join(DRAWN_FILE));
     }
 
     #[test]
