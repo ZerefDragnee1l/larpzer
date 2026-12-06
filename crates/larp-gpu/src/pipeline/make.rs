@@ -1646,7 +1646,7 @@ fn worker_count() -> (usize, usize) {
     let override_jobs = JOB_OVERRIDE.load(Ordering::Relaxed);
     if override_jobs > 0 {
         let workers = override_jobs.clamp(1, 64);
-        tracing::info!(workers, "host pipeline workers: started");
+        tracing::info!(workers, while_held = workers, "host pipeline workers: started");
         return (workers, workers);
     }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());

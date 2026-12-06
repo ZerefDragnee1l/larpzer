@@ -20,8 +20,8 @@ struct ScanStats {
 }
 
 pub fn run(cfg: larp_core::Config, jobs: Option<usize>, scan: Vec<PathBuf>) -> Result<()> {
-    let _pipelines = cfg.cache_subdir("pipelines")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let pipelines = cfg.cache_subdir("pipelines")?;
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines);
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
 
     if !scan.is_empty() {
