@@ -95,7 +95,18 @@ fn build() -> &'static [u8; 32] {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(container, "shader.dxil", translate).map(|(shader, _)| shader)
+}
+
+/// Translates `container` and persists it in the opened shader cache if not
+/// already present. Returns `Ok(true)` if the translation was already cached on
+/// disk, or `Ok(false)` if it was freshly translated and stored.
+pub fn prewarm_shader(container: &[u8]) -> Result<bool, String> {
+    if CACHE.get().is_none() {
+        return Err("shader cache is not configured".to_owned());
+    }
+    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    translation(container, "shader.dxil", translate).map(|(_, hit)| hit)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -103,14 +114,14 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(container, "shader-quad-mask.dxil", translate).map(|(shader, _)| shader)
 }
 
 fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, bool), String> {
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -122,7 +133,7 @@ fn translation(
             container,
             translate,
         ),
-        None => translate(container),
+        None => translate(container).map(|shader| (shader, false)),
     }
 }
 
@@ -171,7 +182,7 @@ fn cached(
     rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, bool), String> {
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
@@ -188,20 +199,21 @@ fn cached(
             std::fs::read(&path).ok().and_then(|b| decode(&b))
         };
         if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+            let ran = converter.ran.load(Ordering::Relaxed);
+            let (counter, what) = if ran {
                 (&MISSES, "translated and cached")
             } else {
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
+            return Ok((shader, !ran));
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    (converter.translate)(container).map(|shader| (shader, false))
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -448,6 +460,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
             translate,
         )
         .expect("load shader translation")
+        .0
     };
 
     let before = counts();

@@ -17,6 +17,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod prewarm;
 mod run;
 mod shader;
 mod subrender;
@@ -101,6 +102,15 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+    },
+    /// Pre-compile cached shaders and listed D3D12 pipelines headlessly before launching the game.
+    Prewarm {
+        /// Worker threads (default: from LARP_PRELOAD_THREADS or 75% of logical cores).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Scan game files or directories for shader containers and pre-translate DXIL into cache/shaders/.
+        #[arg(long)]
+        scan: Vec<PathBuf>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -206,6 +216,10 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
+        Command::Prewarm { jobs, scan } => {
+            let cfg = larp_core::Config::load()?;
+            prewarm::run(cfg, jobs, scan)
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -284,4 +298,40 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     let game = larp_core::Config::load()?.game_dir;
     anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
     Ok(game.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_prewarm_flags() {
+        let cli = Cli::try_parse_from([
+            "larp",
+            "prewarm",
+            "--jobs",
+            "8",
+            "--scan",
+            "game/one",
+            "--scan",
+            "game/two",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Prewarm { jobs, scan } => {
+                assert_eq!(jobs, Some(8));
+                assert_eq!(scan, vec![PathBuf::from("game/one"), PathBuf::from("game/two")]);
+            }
+            _ => panic!("expected Prewarm command"),
+        }
+
+        let bare = Cli::try_parse_from(["larp", "prewarm"]).unwrap();
+        match bare.command {
+            Command::Prewarm { jobs, scan } => {
+                assert_eq!(jobs, None);
+                assert!(scan.is_empty());
+            }
+            _ => panic!("expected Prewarm command"),
+        }
+    }
 }

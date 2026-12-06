@@ -63,6 +63,11 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Listed as a previously drawn graphics pipeline to keep resident in
+    /// memory at startup ([`LARP_PRELOAD_HOT_MAX`]).
+    preload_resident: AtomicBool,
+    /// Ensures `created::note_hot` is called at most once per `Pending`.
+    hot_noted: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -86,6 +91,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            preload_resident: AtomicBool::new(false),
+            hot_noted: AtomicBool::new(false),
         }
     }
 
@@ -105,6 +112,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            preload_resident: AtomicBool::new(false),
+            hot_noted: AtomicBool::new(false),
         }
     }
 
@@ -126,6 +135,9 @@ impl Pending {
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+            if PREWARMING.load(Ordering::Relaxed) {
+                LISTED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -151,7 +163,12 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let prewarming = PREWARMING.load(Ordering::Relaxed);
+        let hot = !prewarming
+            && !self.computes()
+            && self.preload_resident.load(Ordering::Relaxed)
+            && preload_resident_enabled();
+        let warming = !self.computes() && !hot && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -171,18 +188,37 @@ impl Pending {
             }
             made = host();
         }
+        if prewarming && made.is_none() {
+            LISTED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = if prewarming {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if !asked {
-                self.warmed.store(true, Ordering::Relaxed);
-                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-            }
-            asked
+            self.warmed.store(true, Ordering::Relaxed);
+            self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            false
+        } else {
+            made.is_none()
+                || compute
+                || hot
+                || {
+                    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                    if !asked {
+                        self.warmed.store(true, Ordering::Relaxed);
+                        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                    }
+                    asked
+                }
         };
         if keep {
-            let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+            let kept = if compute {
+                &KEPT_COMPUTE
+            } else if hot {
+                &KEPT_HOT
+            } else {
+                &KEPT_FOR_DRAWS
+            };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
         } else {
@@ -308,8 +344,49 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 /// pipelines (all kept), and the graphics pipelines released as soon as
 /// made because nothing had asked ([`Pending::make`]).
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
+static KEPT_HOT: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+
+const DEFAULT_HOT_MAX: usize = 4096;
+
+/// Parses `LARP_PRELOAD_HOT_MAX`: `"0"` / `"off"` / `"false"` disables hot-PSO
+/// resident preloading, `"all"` / `"max"` / `"unlimited"` keeps every hot
+/// graphics pipeline resident, and a numeric string overrides the default 4,096.
+fn parse_hot_max(raw: Option<&str>) -> usize {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_HOT_MAX;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => 0,
+        "all" | "max" | "unlimited" => usize::MAX,
+        other => other.parse::<usize>().unwrap_or(DEFAULT_HOT_MAX),
+    }
+}
+
+fn hot_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = parse_hot_max(std::env::var("LARP_PRELOAD_HOT_MAX").ok().as_deref());
+        tracing::info!(hot_max = max, "pipelines: hot-PSO resident preload cap (LARP_PRELOAD_HOT_MAX)");
+        max
+    })
+}
+
+/// Set while `prewarm_catalog` runs offline so hot graphics pipelines are
+/// not retained in memory inside the CLI process.
+static PREWARMING: AtomicBool = AtomicBool::new(false);
+
+fn preload_resident_enabled() -> bool {
+    if PREWARMING.load(Ordering::Relaxed) {
+        return false;
+    }
+    static ENV_ON: OnceLock<bool> = OnceLock::new();
+    *ENV_ON.get_or_init(|| {
+        !std::env::var("LARP_PRELOAD_RESIDENT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -329,6 +406,9 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
+    if !p.computes() && !p.hot_noted.load(Ordering::Relaxed) && !p.hot_noted.swap(true, Ordering::Relaxed) {
+        super::created::note_hot(&p.key);
+    }
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
         && let Some(base) = &p.base
@@ -850,14 +930,20 @@ fn queue(p: &Arc<Pending>) {
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
         start(p, QUEUED);
+    } else if PREWARMING.load(Ordering::Relaxed) {
+        LISTED_SKIPPED.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+fn ensure_listed() {
+    static LISTED: std::sync::Once = std::sync::Once::new();
+    LISTED.call_once(listed);
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    ensure_listed();
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     queue(&p);
@@ -876,14 +962,24 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    let prewarming = PREWARMING.load(Ordering::Relaxed);
+    if !prewarming {
+        HOLD.store(true, Ordering::Relaxed);
+    }
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
+        LISTED_COUNT.store(list.len(), Ordering::Relaxed);
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let cap = if preload_resident_enabled() { hot_max() } else { 0 };
+        let hot_keys: std::collections::HashSet<String> = if cap > 0 {
+            super::created::hots_ordered().into_iter().take(cap).collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let [mut queued, mut variants, mut without_shader, mut hot_marked] = [0u64; 4];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -892,13 +988,23 @@ fn listed() {
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
+                LISTED_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
+            if !p.computes() && p.graphics.is_some() && hot_keys.contains(p.key()) {
+                p.preload_resident.store(true, Ordering::Relaxed);
+                hot_marked += 1;
+            }
             queue(&p);
             queued += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
+                let q = shared(Pending::quad_of(&p));
+                if hot_keys.contains(q.key()) {
+                    q.preload_resident.store(true, Ordering::Relaxed);
+                    hot_marked += 1;
+                }
+                queue(&q);
                 variants += 1;
             }
         }
@@ -906,21 +1012,103 @@ fn listed() {
             listed = list.len(),
             queued,
             quad_mask_variants = variants,
+            hot_resident = hot_marked,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
-    progress();
+    if !prewarming {
+        progress();
+    }
 }
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+static LISTED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LISTED_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+static JOB_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// Summary returned by [`prewarm_catalog`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrewarmReport {
+    pub listed: usize,
+    pub compiled: usize,
+    pub cached: usize,
+    pub skipped: usize,
+    pub elapsed_ms: u64,
+}
+
+/// Headlessly compiles every pipeline listed in `created-pipelines.bin` and
+/// flushes all cached blobs to disk without retaining live PSOs in memory.
+pub fn prewarm_catalog(jobs: Option<usize>) -> Result<PrewarmReport, String> {
+    if super::blobs::dir().is_none() {
+        return Err("pipeline cache directory is not configured".to_owned());
+    }
+    crate::host::Host::init_headless()?;
+    crate::descriptor::host::probe_view_limit();
+
+    struct PrewarmGuard;
+    impl Drop for PrewarmGuard {
+        fn drop(&mut self) {
+            PREWARMING.store(false, Ordering::Release);
+        }
+    }
+    PREWARMING.store(true, Ordering::Release);
+    let _guard = PrewarmGuard;
+
+    if let Some(n) = jobs {
+        JOB_OVERRIDE.store(n.clamp(1, 64), Ordering::Relaxed);
+    }
+
+    let began = Instant::now();
+    let finished_before = FINISHED.load(Ordering::Relaxed);
+    let made_before = super::blobs::MADE.load(Ordering::Relaxed);
+    let loaded_before = super::blobs::LOADED.load(Ordering::Relaxed);
+    let passed_before = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+    let skipped_before = LISTED_SKIPPED.load(Ordering::Relaxed);
+
+    ensure_listed();
+
+    let mut last_report = Instant::now();
+    while !LISTED_QUEUED.load(Ordering::Acquire) || WAITING.load(Ordering::Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(50));
+        if last_report.elapsed() >= Duration::from_millis(500) {
+            last_report = Instant::now();
+            let done = FINISHED.load(Ordering::Relaxed).saturating_sub(finished_before);
+            let waiting = WAITING.load(Ordering::Relaxed);
+            let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(made_before);
+            let cached = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(loaded_before)
+                + super::blobs::PASSED_OVER.load(Ordering::Relaxed).saturating_sub(passed_before);
+            eprintln!(
+                "prewarm: {done}/{} pipelines ({compiled} compiled, {cached} cached, {waiting} waiting)",
+                done + waiting
+            );
+        }
+    }
+
+    super::blobs::flush();
+    super::created::flush();
+
+    let listed = LISTED_COUNT.load(Ordering::Relaxed);
+    let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(made_before) as usize;
+    let cached = (super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(loaded_before)
+        + super::blobs::PASSED_OVER.load(Ordering::Relaxed).saturating_sub(passed_before)) as usize;
+    let skipped = LISTED_SKIPPED.load(Ordering::Relaxed).saturating_sub(skipped_before);
+
+    Ok(PrewarmReport {
+        listed,
+        compiled,
+        cached,
+        skipped,
+        elapsed_ms: began.elapsed().as_millis() as u64,
+    })
+}
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -1302,6 +1490,12 @@ fn release_queued_slot(from_queued: bool) {
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
 fn worker_count() -> usize {
+    let override_jobs = JOB_OVERRIDE.load(Ordering::Relaxed);
+    if override_jobs > 0 {
+        let workers = override_jobs.clamp(1, 64);
+        tracing::info!(workers, "host pipeline workers: started");
+        return workers;
+    }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
@@ -1396,6 +1590,7 @@ fn say_drained() {
             loaded = LOADED.load(Ordering::Relaxed),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            kept_hot = KEPT_HOT.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -1578,5 +1773,26 @@ mod tests {
             ran_next_frame = true;
         });
         assert!(ran_next_frame);
+    }
+
+    #[test]
+    fn parse_hot_max_handles_defaults_keywords_numbers_and_invalid_inputs() {
+        assert_eq!(parse_hot_max(None), 4096);
+        assert_eq!(parse_hot_max(Some("")), 4096);
+        assert_eq!(parse_hot_max(Some("   ")), 4096);
+        assert_eq!(parse_hot_max(Some("0")), 0);
+        assert_eq!(parse_hot_max(Some(" 0 ")), 0);
+        assert_eq!(parse_hot_max(Some("off")), 0);
+        assert_eq!(parse_hot_max(Some("OFF")), 0);
+        assert_eq!(parse_hot_max(Some("false")), 0);
+        assert_eq!(parse_hot_max(Some("False")), 0);
+        assert_eq!(parse_hot_max(Some("all")), usize::MAX);
+        assert_eq!(parse_hot_max(Some("ALL")), usize::MAX);
+        assert_eq!(parse_hot_max(Some("max")), usize::MAX);
+        assert_eq!(parse_hot_max(Some("unlimited")), usize::MAX);
+        assert_eq!(parse_hot_max(Some("8192")), 8192);
+        assert_eq!(parse_hot_max(Some(" 2048 ")), 2048);
+        assert_eq!(parse_hot_max(Some("-5")), 4096);
+        assert_eq!(parse_hot_max(Some("invalid")), 4096);
     }
 }

@@ -1837,18 +1837,31 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+static HOST: OnceLock<Result<Host, String>> = OnceLock::new();
+
+fn init_host() -> &'static Result<Host, String> {
+    HOST.get_or_init(|| {
+        create().map_err(|e| {
+            let msg = format!("{e}");
+            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+            msg
+        })
+    })
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    init_host().as_ref().ok()
+}
+
+impl Host {
+    /// Initializes the global host D3D12 device without creating a window or
+    /// swap chain so offline prewarming can compile shaders and pipelines.
+    /// Returns `Err` cleanly if D3D12 cannot initialize.
+    pub(crate) fn init_headless() -> Result<&'static Host, String> {
+        init_host().as_ref().map_err(Clone::clone)
+    }
 }
 
 /// Native driver blob compatibility for the adapter selected by D3D12.

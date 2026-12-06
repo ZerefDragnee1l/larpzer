@@ -202,3 +202,9 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+/// Initializes the host D3D12 device headlessly (without a window or swap chain)
+/// so offline tools can probe host limits and compile shaders and pipelines.
+pub fn init_headless() -> Result<(), String> {
+    host::Host::init_headless().map(|_| ())
+}

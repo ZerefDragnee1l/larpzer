@@ -25,18 +25,20 @@
 //! those creations again, and the files are then to be deleted for a run
 //! to write anew.
 //!
-//! Three files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
+//! Four files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
 //! behind its length. [`SHADERS_FILE`]: the containers the records name.
 //! [`QUADS_FILE`]: the keys of the pipelines a draw asked a quad mask
-//! variant of, which the title says only at the draw ([`note_quad`]). A
-//! run appends what the files lack; creations are told apart by the key a
-//! title pipeline has across runs (`make::key_of`: the title's bytes can
-//! differ in their padding). The creating thread only puts its record
-//! aside ([`note`]); the files are read and written by whoever saves
-//! ([`save`]: the blobs' writer, and the end). A run's first save scans the files
-//! and works out every record's key, on the saving thread. A file's
-//! reading ends at the first record that does not read (one a kill cut
-//! short), and the next append writes over it.
+//! variant of, which the title says only at the draw ([`note_quad`]).
+//! [`HOT_FILE`]: the keys of the graphics pipelines a draw actually used,
+//! in first-draw order ([`note_hot`]). A run appends what the files lack;
+//! creations are told apart by the key a title pipeline has across runs
+//! (`make::key_of`: the title's bytes can differ in their padding). The
+//! creating thread only puts its record aside ([`note`]); the files are
+//! read and written by whoever saves ([`save`]: the blobs' writer, and the
+//! end). A run's first save scans the files and works out every record's
+//! key, on the saving thread. A file's reading ends at the first record
+//! that does not read (one a kill cut short), and the next append writes
+//! over it.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
@@ -60,6 +62,8 @@ const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
+/// The keys of graphics pipelines actually drawn, a line each in first-draw order.
+const HOT_FILE: &str = "hot-pipelines.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -145,7 +149,8 @@ impl Record {
 
 /// This run's creations: their keys and their shaders' hashes, and what
 /// of them is not looked up in the files yet (records by key, containers
-/// by hash); and the pipelines a draw asked a quad mask variant of.
+/// by hash); the pipelines a draw asked a quad mask variant of; and the
+/// graphics pipelines a draw actually used.
 #[derive(Default)]
 struct Noted {
     keys: HashSet<String>,
@@ -154,6 +159,8 @@ struct Noted {
     fresh_shaders: Vec<Arc<Shader>>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
+    hots: HashSet<String>,
+    fresh_hots: Vec<String>,
 }
 
 impl Noted {
@@ -195,24 +202,37 @@ pub(crate) fn note_quad(key: &str) {
     }
 }
 
+/// A draw used the graphics pipeline with `key`.
+pub(crate) fn note_hot(key: &str) {
+    if super::blobs::dir().is_none() || key.is_empty() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.hots.insert(key.to_owned()) {
+        noted.fresh_hots.push(key.to_owned());
+    }
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
-    NOTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|n| !n.fresh.is_empty() || !n.fresh_shaders.is_empty() || !n.fresh_quads.is_empty())
+    NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|n| {
+        !n.fresh.is_empty() || !n.fresh_shaders.is_empty() || !n.fresh_quads.is_empty() || !n.fresh_hots.is_empty()
+    })
 }
 
 /// The files as the saves of this run know them: the keys of the list's
 /// records, the hashes of the stored containers, each file's length up to
-/// its last whole record, and the pipelines with a quad mask variant.
+/// its last whole record, the pipelines with a quad mask variant, and the
+/// drawn graphics pipelines.
 struct Disk {
     keys: HashSet<String>,
     whole: u64,
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
+    hots: HashSet<String>,
+    hots_whole: u64,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -226,12 +246,15 @@ impl Disk {
         };
         let (records, whole) = parse(&bytes);
         let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
+        let (hots_ordered, hots_whole) = read_hots_ordered_with_whole(dir);
         Ok(Self {
             keys: records.iter().map(Listed::key).collect(),
             whole,
             shaders,
             shaders_whole,
             quads: read_quads(dir),
+            hots: hots_ordered.into_iter().collect(),
+            hots_whole,
         })
     }
 }
@@ -299,44 +322,113 @@ pub(crate) fn save() -> Option<io::Result<(usize, usize)>> {
     save_to(dir, &mut disk, &NOTED, append_shaders)
 }
 
+/// Flushes any pending catalog, quad, and hot-pipeline entries to disk.
+pub(crate) fn flush() {
+    if let Some(Err(e)) = save() {
+        tracing::warn!(error = %e, "pipeline catalog: failed to flush");
+    }
+}
+
+/// Persists only newly noted hot pipeline keys into [`HOT_FILE`].
+#[allow(dead_code)]
+pub(crate) fn flush_hot() -> Option<io::Result<usize>> {
+    let dir = super::blobs::dir()?;
+    let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    flush_hot_to(dir, &mut disk, &NOTED)
+}
+
+fn ensure_disk<'a>(dir: &Path, slot: &'a mut Option<Disk>) -> io::Result<&'a mut Disk> {
+    match slot {
+        Some(disk) => Ok(disk),
+        slot => Disk::read(dir).map(|index| slot.insert(index)),
+    }
+}
+
+fn flush_hot_to(dir: &Path, disk: &mut Option<Disk>, noted: &Mutex<Option<Noted>>) -> Option<io::Result<usize>> {
+    let fresh_hots = {
+        let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
+        let noted = noted.as_mut()?;
+        std::mem::take(&mut noted.fresh_hots)
+    };
+    if fresh_hots.is_empty() {
+        return None;
+    }
+    let put_back = |new_hots: Vec<String>| {
+        if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            noted.fresh_hots.extend(new_hots);
+        }
+    };
+    let disk = match ensure_disk(dir, disk) {
+        Ok(disk) => disk,
+        Err(error) => {
+            put_back(fresh_hots);
+            return Some(Err(error));
+        }
+    };
+    let new_hots: Vec<_> = fresh_hots.into_iter().filter(|key| !disk.hots.contains(key)).collect();
+    if new_hots.is_empty() {
+        return Some(Ok(0));
+    }
+    let count = new_hots.len();
+    match append_hot_lines(&dir.join(HOT_FILE), disk.hots_whole, &new_hots) {
+        Ok(whole) => {
+            disk.hots_whole = whole;
+            disk.hots.extend(new_hots);
+            Some(Ok(count))
+        }
+        Err(e) => {
+            put_back(new_hots);
+            Some(Err(e))
+        }
+    }
+}
+
+fn append_hot_lines(path: &Path, whole: u64, keys: &[String]) -> io::Result<u64> {
+    let payload: String = keys.iter().map(|key| format!("{key}\n")).collect();
+    let mut file = open_at(path, whole)?;
+    file.write_all(payload.as_bytes())?;
+    file.sync_data()?;
+    Ok(whole + payload.len() as u64)
+}
+
 fn save_to(
     dir: &Path,
     disk: &mut Option<Disk>,
     noted: &Mutex<Option<Noted>>,
     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
 ) -> Option<io::Result<(usize, usize)>> {
-    let (fresh, fresh_shaders, fresh_quads) = {
+    let (fresh, fresh_shaders, fresh_quads, fresh_hots) = {
         let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
             std::mem::take(&mut noted.fresh),
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
+            std::mem::take(&mut noted.fresh_hots),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() {
+    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_hots.is_empty() {
         return None;
     }
-    let put_back = |new_shaders, new, new_quads: Vec<String>| {
+    let put_back = |new_shaders, new, new_quads: Vec<String>, new_hots: Vec<String>| {
         if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
+            noted.fresh_hots.extend(new_hots);
         }
     };
-    let disk = match disk {
-        Some(disk) => disk,
-        slot => match Disk::read(dir) {
-            Ok(index) => slot.insert(index),
-            Err(error) => {
-                put_back(fresh_shaders, fresh, fresh_quads);
-                return Some(Err(error));
-            }
-        },
+    let disk = match ensure_disk(dir, disk) {
+        Ok(disk) => disk,
+        Err(error) => {
+            put_back(fresh_shaders, fresh, fresh_quads, fresh_hots);
+            return Some(Err(error));
+        }
     };
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
+    let new_hots: Vec<_> = fresh_hots.into_iter().filter(|key| !disk.hots.contains(key)).collect();
     if !new_shaders.is_empty() {
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
             Ok(whole) => {
@@ -344,7 +436,7 @@ fn save_to(
                 disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
             }
             Err(e) => {
-                put_back(new_shaders, new, new_quads);
+                put_back(new_shaders, new, new_quads, new_hots);
                 return Some(Err(e));
             }
         }
@@ -353,7 +445,7 @@ fn save_to(
         match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
-                put_back(Vec::new(), new, new_quads);
+                put_back(Vec::new(), new, new_quads, new_hots);
                 return Some(Err(e));
             }
         }
@@ -367,7 +459,19 @@ fn save_to(
         match written {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), new_quads);
+                put_back(Vec::new(), Vec::new(), new_quads, new_hots);
+                return Some(Err(e));
+            }
+        }
+    }
+    if !new_hots.is_empty() {
+        match append_hot_lines(&dir.join(HOT_FILE), disk.hots_whole, &new_hots) {
+            Ok(whole) => {
+                disk.hots_whole = whole;
+                disk.hots.extend(new_hots);
+            }
+            Err(e) => {
+                put_back(Vec::new(), Vec::new(), Vec::new(), new_hots);
                 return Some(Err(e));
             }
         }
@@ -465,6 +569,47 @@ pub(crate) fn quads() -> HashSet<String> {
 fn read_quads(dir: &Path) -> HashSet<String> {
     let listed = std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default();
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+}
+
+/// The keys of graphics pipelines actually drawn in earlier runs, in first-draw order
+/// (deduplicated; empty, control-containing, non-UTF-8, or torn lines are ignored).
+pub(crate) fn hots_ordered() -> Vec<String> {
+    super::blobs::dir().map_or_else(Vec::new, |dir| read_hots_ordered_with_whole(dir).0)
+}
+
+/// The keys of graphics pipelines actually drawn in earlier runs.
+#[allow(dead_code)]
+pub(crate) fn hots() -> HashSet<String> {
+    hots_ordered().into_iter().collect()
+}
+
+fn read_hots_ordered_with_whole(dir: &Path) -> (Vec<String>, u64) {
+    let Ok(bytes) = std::fs::read(dir.join(HOT_FILE)) else {
+        return (Vec::new(), 0);
+    };
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    let mut whole = 0usize;
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'\n' {
+            continue;
+        }
+        let slice = &bytes[start..i];
+        start = i + 1;
+        whole = start;
+        let Ok(line) = std::str::from_utf8(slice) else {
+            continue;
+        };
+        let key = line.trim();
+        if key.is_empty() || key.bytes().any(|c| c.is_ascii_control()) {
+            continue;
+        }
+        if seen.insert(key.to_owned()) {
+            ordered.push(key.to_owned());
+        }
+    }
+    (ordered, whole as u64)
 }
 
 /// One creation read back from the file.
@@ -640,6 +785,66 @@ mod tests {
         let mut stored = ListedShaders::new(&file);
         assert!(stored.resolve("pixel", "not in the file").is_none());
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve("pixel", &live.hash).unwrap())); }
+    }
+
+    #[test]
+    fn hot_pipelines_serialize_deduplicate_and_ignore_torn_or_empty_lines() {
+        let scratch = registration_tests::TestDir::new();
+        let dir = scratch.0.as_path();
+        let noted = Mutex::new(Some(Noted::default()));
+        let mut disk = None;
+
+        // First run: record hot keys with duplicates in first-draw order.
+        for key in ["k_first", "k_second", "k_first", "k_third", "k_second"] {
+            let mut guard = noted.lock().unwrap();
+            let n = guard.as_mut().unwrap();
+            if n.hots.insert(key.to_owned()) {
+                n.fresh_hots.push(key.to_owned());
+            }
+        }
+        assert_eq!(save_to(dir, &mut disk, &noted, append_shaders).unwrap().unwrap(), (0, 0));
+        let raw = std::fs::read_to_string(dir.join(HOT_FILE)).unwrap();
+        assert_eq!(raw, "k_first\nk_second\nk_third\n");
+
+        // Inject blank lines, invalid UTF-8, control bytes, duplicates, and an incomplete torn tail.
+        let mut corrupted = Vec::new();
+        corrupted.extend_from_slice(b"\n  \r\nk_first\n\xff\xfe\nk_second\nk_with_\0nul\nk_first\nk_third\ntorn_without_newline");
+        std::fs::write(dir.join(HOT_FILE), &corrupted).unwrap();
+
+        let (reloaded, whole) = read_hots_ordered_with_whole(dir);
+        assert_eq!(reloaded, vec!["k_first", "k_second", "k_third"]);
+        let reloaded_set: HashSet<String> = reloaded.iter().cloned().collect();
+        assert_eq!(reloaded_set.len(), 3);
+        assert_eq!(whole as usize, corrupted.len() - "torn_without_newline".len());
+
+        // Simulate next run: disk index reloads cleanly and subsequent append overwrites the torn tail.
+        disk = None;
+        *noted.lock().unwrap() = Some(Noted::default());
+        for key in ["k_second", "k_fourth", "k_fourth"] {
+            let mut guard = noted.lock().unwrap();
+            let n = guard.as_mut().unwrap();
+            if n.hots.insert(key.to_owned()) {
+                n.fresh_hots.push(key.to_owned());
+            }
+        }
+        assert_eq!(save_to(dir, &mut disk, &noted, append_shaders).unwrap().unwrap(), (0, 0));
+        let (after_append, _) = read_hots_ordered_with_whole(dir);
+        assert_eq!(after_append, vec!["k_first", "k_second", "k_third", "k_fourth"]);
+        let file_text = std::fs::read_to_string(dir.join(HOT_FILE));
+        assert!(file_text.is_err(), "earlier non-utf8 line stays ignored while new append follows last newline");
+        let after_bytes = std::fs::read(dir.join(HOT_FILE)).unwrap();
+        assert!(after_bytes.ends_with(b"k_third\nk_fourth\n"));
+
+        // flush_hot_to appends newly noted hot keys directly and skips duplicates.
+        {
+            let mut guard = noted.lock().unwrap();
+            let n = guard.as_mut().unwrap();
+            n.hots.insert("k_fifth".to_owned());
+            n.fresh_hots.push("k_fifth".to_owned());
+            n.fresh_hots.push("k_first".to_owned());
+        }
+        assert_eq!(flush_hot_to(dir, &mut disk, &noted).unwrap().unwrap(), 1);
+        assert_eq!(read_hots_ordered_with_whole(dir).0, vec!["k_first", "k_second", "k_third", "k_fourth", "k_fifth"]);
     }
 
     #[test]
