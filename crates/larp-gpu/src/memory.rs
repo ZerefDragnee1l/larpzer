@@ -454,6 +454,15 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Removes a dropped [`HostHeap`] pointer from `Memory::heaps` so stale entries
+/// are not retained or matched if a future heap reuses the same address.
+pub(crate) fn heap_dropped(heap: &HostHeap) {
+    let key = std::ptr::from_ref(heap) as usize;
+    if let Some(m) = memory().as_mut() {
+        m.heaps.remove(&key);
+    }
+}
+
 /// Where the directory is (diagnostics): 0 not made yet, 1 the PC's
 /// memory, 2 the card's.
 #[cfg(feature = "diagnostics")]

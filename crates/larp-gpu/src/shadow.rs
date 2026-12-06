@@ -685,8 +685,12 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
-/// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Snapshot memory kept for reuse (already touched, so no page faults),
+/// along with the coarse timestamp (ms) when each buffer was returned.
+static POOL: Mutex<Vec<(Vec<u8>, u64)>> = Mutex::new(Vec::new());
+
+/// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
+const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
@@ -698,31 +702,71 @@ fn pooled(n: usize) -> Vec<u8> {
     let fit = pool
         .iter()
         .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
+        .filter(|(_, (v, _))| v.capacity() >= n && v.capacity() <= most)
+        .min_by_key(|(_, (v, _))| v.capacity())
         .map(|(i, _)| i);
     let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
+        Some(i) => pool.swap_remove(i).0,
         None => Vec::with_capacity(n),
     };
     v.clear();
     v
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// Returns a snapshot buffer to the pool: refuses single buffers larger than
+/// [`SNAPSHOT_POOL_KEPT`], and keeps at most 8 buffers up to [`SNAPSHOT_POOL_KEPT`]
+/// bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    pool.truncate(8);
-    let (mut seen, mut total) = (0, 0usize);
-    pool.retain(|v| {
-        seen += 1;
-        total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
-    });
+    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
+        return;
+    }
+    let now = crate::host::coarse_ms();
+    let dropped = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push((v, now));
+        pool.sort_by_key(|(v, _)| std::cmp::Reverse(v.capacity()));
+        let mut dropped = if pool.len() > 8 {
+            pool.drain(8..).map(|(v, _)| v).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mut total = 0usize;
+        let mut i = 0;
+        while i < pool.len() {
+            let next = total.saturating_add(pool[i].0.capacity());
+            if next <= SNAPSHOT_POOL_KEPT {
+                total = next;
+                i += 1;
+            } else {
+                dropped.push(pool.remove(i).0);
+            }
+        }
+        dropped
+    };
+    drop(dropped);
+}
+
+/// Evicts snapshot buffers from [`POOL`] that have sat unused longer than
+/// the current RAM idle timeout.
+pub(crate) fn trim_snapshot_pool() {
+    let now = crate::host::coarse_ms();
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let mut dropped = Vec::new();
+    {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < pool.len() {
+            if now.saturating_sub(pool[i].1) >= idle_ms {
+                dropped.push(pool.swap_remove(i).0);
+            } else {
+                i += 1;
+            }
+        }
+        if !dropped.is_empty() {
+            pool.sort_by_key(|(v, _)| std::cmp::Reverse(v.capacity()));
+        }
+    }
+    drop(dropped);
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -1541,7 +1585,7 @@ pub(crate) fn memory() -> [u64; 6] {
     };
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
+        (pool.len() as u64, pool.iter().map(|(v, _)| v.capacity() as u64).sum::<u64>())
     };
     [
         LIVE[0].load(Ordering::Relaxed),
@@ -3605,6 +3649,15 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+/// Drops idle staging arenas when unused or past [`Staging`]'s retention cap.
+pub(crate) fn trim_staging() {
+    let now = crate::host::coarse_ms();
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let finished = crate::host::finished();
+    let dropped = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()).staging.trim_idle(finished, now, idle_ms);
+    drop(dropped);
+}
+
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4691,4 +4744,35 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+        // Single buffer > 64 MiB must be refused, not kept.
+        give_back(Vec::with_capacity(SNAPSHOT_POOL_KEPT + 4096));
+        assert!(POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        // Returning 3 * 30 MiB = 90 MiB keeps total <= 64 MiB (at most 2 buffers = 60 MiB).
+        for _ in 0..3 {
+            give_back(Vec::with_capacity(30 << 20));
+        }
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let total: usize = pool.iter().map(|(v, _)| v.capacity()).sum();
+            assert!(total <= SNAPSHOT_POOL_KEPT, "total {total} exceeded {SNAPSHOT_POOL_KEPT}");
+            assert_eq!(pool.len(), 2);
+        }
+
+        // Reuse pops a matching buffer.
+        let reused = pooled(20 << 20);
+        assert!(reused.capacity() >= (20 << 20));
+        assert_eq!(POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        drop(reused);
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 }

@@ -267,6 +267,15 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Drops idle staging arenas when unused or past [`Staging`]'s retention cap.
+pub(crate) fn trim_idle() {
+    let now = crate::host::coarse_ms();
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let finished = crate::host::finished();
+    let dropped = feed().staging.trim_idle(finished, now, idle_ms);
+    drop(dropped);
+}
+
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];

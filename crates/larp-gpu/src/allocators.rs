@@ -104,7 +104,11 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// Maximum number of reset allocators retained per kind in [`FREE`].
+const MAX_FREE_PER_KIND: usize = 16;
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse,
+/// dropping excess allocators beyond [`MAX_FREE_PER_KIND`].
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
     // SAFETY: every list recorded from it since its reset gave its lease
@@ -114,7 +118,16 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let excess = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        if free[kind].len() < MAX_FREE_PER_KIND {
+            free[kind].push(pooled);
+            None
+        } else {
+            Some(pooled)
+        }
+    };
+    drop(excess);
 }
 
 /// A thread's allocators for the frame, by kind.
