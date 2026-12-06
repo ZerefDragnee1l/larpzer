@@ -1613,7 +1613,7 @@ pub(crate) fn memory_line() {
             (Arc::as_ptr(s) as usize, s.len, Arc::strong_count(s), crate::host::references(&s.buffer))
         }))
     };
-    let kept: u64 = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|v| v.capacity() as u64).sum();
+    let kept: u64 = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(v, _)| v.capacity() as u64).sum();
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();
     let waiting = crate::host::retired_waiting();
