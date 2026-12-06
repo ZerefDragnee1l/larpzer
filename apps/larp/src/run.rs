@@ -361,16 +361,24 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// each one missing is said, and with none the title is left as it is.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
+    const DLL: &str = "amd_fidelityfx_loader_xbox";
+    let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     if !dlss::wanted() {
+        if let Some(mode) = mode {
+            crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
+        }
         return Ok(());
     }
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
+        if let Some(mode) = mode {
+            crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
+        }
     };
-    const DLL: &str = "amd_fidelityfx_loader_xbox";
-    let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
-        not_used("no hooks for this build (the upscaler's pick)");
+    let Some(mode) = mode else {
+        println!("dlss           not used: no hooks for this build (the upscaler's pick)");
+        dlss::not_used("no hooks for this build (the upscaler's pick)");
         return Ok(());
     };
     let imports = [
