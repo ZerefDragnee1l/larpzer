@@ -125,6 +125,8 @@ pub(super) struct Menu {
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
     values: Option<std::collections::BTreeMap<String, String>>,
+    /// Initial indices of `super::extra::STARTS` before the first change in this run.
+    pub(super) start_initial: Option<Vec<usize>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
 }
@@ -215,6 +217,11 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
         .collect();
     // The first page ends with the menu's style: the way to the new look.
     if page == TAB_PICTURE {
+        if let Some(pos) = list.iter().position(|&i| s.opts[i].def.key == "frame_generator") {
+            list.insert(pos + 1, MFG_UNLOCKER_ROW);
+        } else {
+            list.push(MFG_UNLOCKER_ROW);
+        }
         list.push(STYLE_ROW);
     }
     list
@@ -222,6 +229,8 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
 
 /// The menu's style as a row of the classic panel (not one of the options).
 const STYLE_ROW: usize = usize::MAX;
+/// The MFG Unlocker start toggle as a row of the classic panel.
+const MFG_UNLOCKER_ROW: usize = usize::MAX - 1;
 
 /// Where `pick` stands in an option's picks: the default first.
 pub(super) fn index(pick: Pick) -> usize {
@@ -442,7 +451,27 @@ fn act_on(s: &mut State, act: u32) {
         switch_style(s);
         return;
     }
-    if let Some(e) = s.menu.edit.filter(|_| o != STYLE_ROW) {
+    if let Some(e) = s.menu.edit.filter(|_| o == MFG_UNLOCKER_ROW) {
+        let Some(idx) = super::extra::start("mfg_unlocker") else {
+            s.menu.edit = None;
+            return;
+        };
+        let n = super::extra::STARTS[idx].values.len();
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            if super::extra::current(s, idx) != e {
+                super::extra::set(s, idx, e);
+            }
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+    if let Some(e) = s.menu.edit.filter(|_| o != STYLE_ROW && o != MFG_UNLOCKER_ROW) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
@@ -464,6 +493,15 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 && o == MFG_UNLOCKER_ROW {
+        if let Some(idx) = super::extra::start("mfg_unlocker") {
+            if super::extra::fixed(idx) {
+                let var = super::extra::STARTS[idx].first.unwrap_or("LARP_MFG_UNLOCKER");
+                s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+            } else {
+                s.menu.edit = Some(super::extra::current(s, idx));
+            }
+        }
     } else if act & CONFIRM != 0 && o != STYLE_ROW {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -1114,6 +1152,46 @@ fn show_classic(s: &State) {
             ));
             continue;
         }
+        if o == MFG_UNLOCKER_ROW {
+            let label_tone = if selected { Tone::Heading } else { Tone::Text };
+            let mut spans = vec![span(
+                LABEL_AT,
+                larp_core::i18n::text("look.start.mfg_unlocker.label"),
+                label_tone,
+            )];
+            if let Some(idx) = super::extra::start("mfg_unlocker") {
+                if super::extra::fixed(idx) {
+                    let val = larp_core::i18n::text(if crate::mfg::enabled() {
+                        "menu.choice.on"
+                    } else {
+                        "menu.choice.off"
+                    });
+                    spans.push(span(VALUE_AT, val, Tone::Fixed));
+                    spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.env"), Tone::Fixed));
+                } else {
+                    let cur = super::extra::current(s, idx);
+                    let val = if let Some(e) = s.menu.edit.filter(|_| selected) {
+                        let choice = super::extra::name(super::extra::STARTS[idx].values[e].1);
+                        format!("< {choice} >")
+                    } else {
+                        super::extra::name(super::extra::STARTS[idx].values[cur].1).to_owned()
+                    };
+                    spans.push(span(VALUE_AT, val, Tone::Value));
+                    spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.start"), Tone::Later));
+                }
+            }
+            if spans.iter().any(|sp| {
+                sp.column == VALUE_AT
+                    && larp_core::i18n::display_width(&sp.text) as u16 >= WHEN_AT - VALUE_AT
+            }) {
+                spans.retain(|sp| sp.column != WHEN_AT);
+            }
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                spans,
+            ));
+            continue;
+        }
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
@@ -1156,9 +1234,14 @@ fn show_classic(s: &State) {
     }
     rows.push(rule());
     let style_row = list.get(at) == Some(&STYLE_ROW);
-    let selected = list.get(at).filter(|&&o| o != STYLE_ROW).map(|&o| &s.opts[o]);
+    let mfg_row = list.get(at) == Some(&MFG_UNLOCKER_ROW);
+    let selected = list
+        .get(at)
+        .filter(|&&o| o != STYLE_ROW && o != MFG_UNLOCKER_ROW)
+        .map(|&o| &s.opts[o]);
     let mut about = match selected {
         Some(o) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
+        None if mfg_row => wrap(larp_core::i18n::text("look.start.mfg_unlocker.about"), (COLUMNS - 2) as usize),
         None if style_row => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         None => Vec::new(),
     };
@@ -1187,6 +1270,29 @@ fn show_classic(s: &State) {
                 };
                 (file::when_localized(when), tone, running)
             }
+        },
+        None if mfg_row => match super::extra::start("mfg_unlocker") {
+            Some(idx) if super::extra::fixed(idx) => {
+                let val = if crate::mfg::enabled() { "1" } else { "0" };
+                (
+                    larp_core::i18n::format("menu.effect.env", &[&"LARP_MFG_UNLOCKER", &val]),
+                    Tone::Fixed,
+                    crate::mfg::status_note().unwrap_or_default(),
+                )
+            }
+            Some(idx) => {
+                let note = if super::extra::pending(s, idx) {
+                    larp_core::i18n::text("look.pending_restart").to_owned()
+                } else {
+                    crate::mfg::status_note().unwrap_or_default()
+                };
+                (
+                    larp_core::i18n::text("look.console.next").to_owned(),
+                    Tone::Later,
+                    note,
+                )
+            }
+            None => (String::new(), Tone::Dim, String::new()),
         },
         None => (String::new(), Tone::Dim, String::new()),
     };

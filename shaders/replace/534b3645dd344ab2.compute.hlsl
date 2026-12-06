@@ -1619,6 +1619,45 @@ bool site11_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
     return 4294967295u == b18;
 }
 
+// Compute quad UV derivatives unconditionally across all 4 lanes of a quad so divergent branches
+// and inactive lanes holding non-UV registers never corrupt SampleGrad gradients.
+void quad_uv_grad(bool is_active, uint u_bits, uint v_bits, out float2 uv_out, out float2 ddx, out float2 ddy)
+{
+    float2 raw_uv = float2(asfloat(u_bits), asfloat(v_bits));
+    bool2 finite_uv = isfinite(raw_uv);
+    bool lane_valid = is_active && finite_uv.x && finite_uv.y;
+    uint u_safe = lane_valid ? u_bits : 0u;
+    uint v_safe = lane_valid ? v_bits : 0u;
+    uint vflag = lane_valid ? 1u : 0u;
+
+    uint a0 = QuadReadLaneAt(vflag, 0u);
+    uint a1 = QuadReadLaneAt(vflag, 1u);
+    uint a2 = QuadReadLaneAt(vflag, 2u);
+    uint a3 = QuadReadLaneAt(vflag, 3u);
+
+    float u0 = asfloat(QuadReadLaneAt(u_safe, 0u));
+    float u1 = asfloat(QuadReadLaneAt(u_safe, 1u));
+    float u2 = asfloat(QuadReadLaneAt(u_safe, 2u));
+    float u3 = asfloat(QuadReadLaneAt(u_safe, 3u));
+    float v0 = asfloat(QuadReadLaneAt(v_safe, 0u));
+    float v1 = asfloat(QuadReadLaneAt(v_safe, 1u));
+    float v2 = asfloat(QuadReadLaneAt(v_safe, 2u));
+    float v3 = asfloat(QuadReadLaneAt(v_safe, 3u));
+
+    bool top_ok = (a0 != 0u) && (a1 != 0u);
+    bool bot_ok = (a2 != 0u) && (a3 != 0u);
+    bool left_ok = (a0 != 0u) && (a2 != 0u);
+    bool right_ok = (a1 != 0u) && (a3 != 0u);
+
+    precise float dux = top_ok ? (u1 - u0) : (bot_ok ? (u3 - u2) : 0.0f);
+    precise float dvx = top_ok ? (v1 - v0) : (bot_ok ? (v3 - v2) : 0.0f);
+    precise float duy = left_ok ? (u2 - u0) : (right_ok ? (u3 - u1) : 0.0f);
+    precise float dvy = left_ok ? (v2 - v0) : (right_ok ? (v3 - v1) : 0.0f);
+
+    uv_out = select(bool2(lane_valid, lane_valid), raw_uv, float2(0.0f, 0.0f));
+    ddx = float2(dux, dvx);
+    ddy = float2(duy, dvy);
+}
 void comp_main()
 {
     uint4 _85 = asuint(_62_m0[1u]);
@@ -1677,6 +1716,152 @@ void comp_main()
     float _281 = float(_278);
     uint _282 = asuint(_281);
     uint _283 = WaveReadLaneAt(_231, _274);
+    // Hoist UV gradient inputs to quad-uniform control flow before tile/bounds/depth branches.
+    bool _q1_active = false;
+    uint _q1_u_bits = 0u;
+    uint _q1_v_bits = 0u;
+    bool _q2_active = false;
+    uint _q2_u_bits = 0u;
+    uint _q2_v_bits = 0u;
+    bool _q3_active = false;
+    uint _q3_u_bits = 0u;
+    uint _q3_v_bits = 0u;
+    if ((_279 < _268) && (_281 < _269))
+    {
+        uint _q__291 = min((((_101 + 352u) >> 5u) << 2u), 2147483584u);
+        uint _q__301 = _277 >> 3u;
+        uint _q__302 = _278 >> 3u;
+        precise float _q__303 = 0.5f + _279;
+        precise float _q__305 = 0.5f + _281;
+        precise float _q__308 = _q__303 * _270;
+        precise float _q__309 = _q__305 * _271;
+        bool _q__310 = (1u & (_283 >> 3u)) == 1u;
+        bool _q__311 = 0.0f > _q__308;
+        bool _q__313 = 1.0f <= _q__308;
+        bool _q__315 = 0.0f > _q__309;
+        bool _q__316 = 1.0f <= _q__309;
+        float4 _q__317 = heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_q__291 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_q__301, _q__302)].xxxx;
+        bool _q__324 = 1u == (1u & (asuint(_q__317.x) >> 1u));
+        if (_q__311 ? false : (_q__313 ? false : (_q__315 ? false : (!_q__316))))
+        {
+            uint _q_depth_tbl = min((((_101 + 224u) >> 5u) << 2u), 2147483584u);
+            uint _q_gbuf_tbl = min((((_133 + 800u) >> 5u) << 2u), 2147483584u);
+            uint _q_mv_tbl = min((((_101 + 288u) >> 5u) << 2u), 2147483584u);
+            uint _q_depth_slot = min(asuint(asfloat(table_lists.Load<uint>((_q_depth_tbl >> 2u) * 4 + 0))), NULL_SLOT);
+            uint _q_gbuf_slot = min(asuint(asfloat(table_lists.Load<uint>((_q_gbuf_tbl >> 2u) * 4 + 0))), NULL_SLOT);
+            uint _q_mv_slot = min(asuint(asfloat(table_lists.Load<uint>((_q_mv_tbl >> 2u) * 4 + 0))), NULL_SLOT);
+
+            uint _q_cb_raw = asuint(asfloat(table_lists.Load<uint>((_109 >> 2u) * 4 + 0)));
+            uint _q_cb_slot = min(_q_cb_raw, NULL_SLOT);
+            uint _q_cb_shift = asuint(asfloat(view_shifts.Load<uint>((min((min(_q_cb_raw, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+            uint _q_off8 = 8u + _q_cb_shift;
+            float _q_proj = asfloat(heap_ByteAddressBuffer(_q_cb_slot).Load<uint>((min(((_q_off8 < _q_cb_shift) ? 8u : _q_off8), 2147483584u) >> 2u) * 4 + 0));
+            uint _q_off12 = 12u + _q_cb_shift;
+            precise float _q_d_one = asfloat(heap_ByteAddressBuffer(_q_cb_slot).Load<uint>((min(((_q_off12 < _q_cb_shift) ? 12u : _q_off12), 2147483584u) >> 2u) * 4 + 0)) + 1.0f;
+
+            float _q_dc = heap_Texture2D_float4(_q_depth_slot).Load(int3(uint2(_277, _278), 0u)).x;
+            if (0.0f == _q_dc)
+            {
+                uint _q_x0 = 4294967294u & _277;
+                uint _q_x1 = 1u | _277;
+                uint _q_y0 = 4294967294u & _278;
+                uint _q_y1 = 1u | _278;
+                float _q_d0 = heap_Texture2D_float4(_q_depth_slot).Load(int3(uint2(_q_x1, _q_y0), 0u)).x;
+                float _q_d1 = heap_Texture2D_float4(_q_depth_slot).Load(int3(uint2(_q_x0, _q_y0), 0u)).x;
+                float _q_d2 = heap_Texture2D_float4(_q_depth_slot).Load(int3(uint2(_q_x0, _q_y1), 0u)).x;
+                float _q_d3 = heap_Texture2D_float4(_q_depth_slot).Load(int3(uint2(_q_x1, _q_y1), 0u)).x;
+                bool _q_c01 = _q_d0 > _q_d1;
+                uint _q_m01 = _q_c01 ? asuint(_q_d0) : asuint(_q_d1);
+                bool _q_c2 = _q_d2 > asfloat(_q_m01);
+                uint _q_m012 = _q_c2 ? asuint(_q_d2) : _q_m01;
+                bool _q_c3 = _q_d3 > asfloat(_q_m012);
+                uint _q_qidx = _q_c3 ? 3u : (_q_c2 ? 2u : uint(_q_c01));
+                float _q_dmax = asfloat(_q_c3 ? asuint(_q_d3) : _q_m012);
+                bool _q_is_s1 = 0.0f == _q_dmax;
+                if ((!_q_is_s1) || ((_283 & 128u) != 0u))
+                {
+                    uint _q_hx = (_q_qidx & 1u) | _q_x0;
+                    uint _q_hy = (_q_qidx >> 1u) | _q_y0;
+                    uint _q_hg = asuint(heap_Texture2D_float4(_q_gbuf_slot).Load(int3(uint2(_q_hx, _q_hy), 0u)).y);
+                    precise float _q_hd_sub = _q_d_one - heap_Texture2D_float4(_q_depth_slot).Load(int3(uint2(_q_hx, _q_hy), 0u)).x;
+                    precise float _q_hd_inv = 1.0f / _q_hd_sub;
+                    precise float _q_hd_val = _q_proj * _q_hd_inv;
+                    precise float _q_hd_neg = (-0.0f) - _q_hd_val;
+                    float _q_hsigned = ((1u == (3u & _q_hg)) || ((2u == (7u & _q_hg)) || (1u == (1u & (_q_hg >> 6u))))) ? _q_hd_neg : _q_hd_val;
+                    if (0.0f > _q_hsigned)
+                    {
+                        precise float _q_hx_half = 0.5f + float(_q_hx);
+                        precise float _q_hy_half = 0.5f + float(_q_hy);
+                        precise float _q_hu_base = _270 * _q_hx_half;
+                        precise float _q_hv_base = _271 * _q_hy_half;
+                        float4 _q_hmv = heap_Texture2D_float4(_q_mv_slot).Load(int3(uint2(_q_hx, _q_hy), 0u));
+                        precise float _q_hmx = _q_hmv.x * _270;
+                        precise float _q_hu = _q_hmx + _q_hu_base;
+                        precise float _q_hmy = _q_hmv.y * _271;
+                        precise float _q_hv = _q_hmy + _q_hv_base;
+                        precise float _q_hu_ndc = (_q_hu * 2.0f) + (-1.0f);
+                        precise float _q_hv_ndc = (_q_hv * 2.0f) + (-1.0f);
+                        bool _q_hu_ok = abs(_q_hu_ndc) < 1.0f;
+                        bool _q_hv_ok = abs(_q_hv_ndc) < 1.0f;
+                        if (_q_hu_ok && _q_hv_ok)
+                        {
+                            if (_q_is_s1)
+                            {
+                                _q1_active = true;
+                                _q1_u_bits = asuint(_q_hu);
+                                _q1_v_bits = asuint(_q_hv);
+                            }
+                            else
+                            {
+                                _q2_active = true;
+                                _q2_u_bits = asuint(_q_hu);
+                                _q2_v_bits = asuint(_q_hv);
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                uint _q_cg = asuint(heap_Texture2D_float4(_q_gbuf_slot).Load(int3(uint2(_277, _278), 0u)).y);
+                precise float _q_cd_sub = _q_d_one - _q_dc;
+                precise float _q_cd_inv = 1.0f / _q_cd_sub;
+                precise float _q_cd_val = _q_proj * _q_cd_inv;
+                precise float _q_cd_neg = (-0.0f) - _q_cd_val;
+                float _q_csigned = ((1u == (3u & _q_cg)) || ((2u == (7u & _q_cg)) || (1u == (1u & (_q_cg >> 6u))))) ? _q_cd_neg : _q_cd_val;
+                if (0.0f > _q_csigned)
+                {
+                    float4 _q_cmv = heap_Texture2D_float4(_q_mv_slot).Load(int3(uint2(_277, _278), 0u));
+                    precise float _q_cmx = _q_cmv.x * _270;
+                    precise float _q_cu = _q_cmx + _q__308;
+                    precise float _q_cmy = _q_cmv.y * _271;
+                    precise float _q_cv = _q_cmy + _q__309;
+                    precise float _q_cu_ndc = (_q_cu * 2.0f) + (-1.0f);
+                    precise float _q_cv_ndc = (_q_cv * 2.0f) + (-1.0f);
+                    bool _q_cu_ok = abs(_q_cu_ndc) < 1.0f;
+                    bool _q_cv_ok = abs(_q_cv_ndc) < 1.0f;
+                    if (_q_cu_ok && _q_cv_ok)
+                    {
+                        _q3_active = true;
+                        _q3_u_bits = asuint(_q_cu);
+                        _q3_v_bits = asuint(_q_cv);
+                    }
+                }
+            }
+        }
+    }
+    float2 _q1_uv;
+    float2 _q1_ddx;
+    float2 _q1_ddy;
+    quad_uv_grad(_q1_active, _q1_u_bits, _q1_v_bits, _q1_uv, _q1_ddx, _q1_ddy);
+    float2 _q2_uv;
+    float2 _q2_ddx;
+    float2 _q2_ddy;
+    quad_uv_grad(_q2_active, _q2_u_bits, _q2_v_bits, _q2_uv, _q2_ddx, _q2_ddy);
+    float2 _q3_uv;
+    float2 _q3_ddx;
+    float2 _q3_ddy;
+    quad_uv_grad(_q3_active, _q3_u_bits, _q3_v_bits, _q3_uv, _q3_ddx, _q3_ddy);
     if ((_279 < _268) && (_281 < _269))
     {
         uint _291 = min((((_101 + 352u) >> 5u) << 2u), 2147483584u);
@@ -1825,13 +2010,6 @@ void comp_main()
                                 precise float _692 = _691 + (-1.0f);
                                 float _693 = asfloat(_574);
                                 precise float _694 = _693 + _693;
-                                uint _697 = WaveGetLaneIndex() & 4294967292u;
-                                float _707 = asfloat(QuadReadLaneAt(_624, 0u));
-                                float _708 = asfloat(QuadReadLaneAt(_627, 0u));
-                                precise float _713 = asfloat(QuadReadLaneAt(_624, 1u)) - _707;
-                                precise float _714 = asfloat(QuadReadLaneAt(_624, 2u)) - _707;
-                                precise float _715 = asfloat(QuadReadLaneAt(_627, 1u)) - _708;
-                                precise float _716 = asfloat(QuadReadLaneAt(_627, 2u)) - _708;
                                 uint _729 = asuint(asfloat(table_lists.Load<uint>((_581 >> 2u) * 4 + 0)));
                                 bool _731 = (_729 >> 31u) != 0u;
                                 uint _734 = _731 ? (_729 << 4u) : 0u;
@@ -1879,7 +2057,7 @@ void comp_main()
                                 precise float _927 = _926 + _918;
                                 precise float _928 = _781.z + _920;
                                 precise float _929 = asfloat(heap_ByteAddressBuffer(_646).Load<uint>((min(((_819 < _655) ? 24u : _819), 2147483584u) >> 2u) * 4 + 0)) + _923;
-                                float _930 = abs(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_101 + 256u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).SampleGrad(_65, float2(_623, _626), float2(_713, _715), float2(_714, _716)).x);
+                                float _930 = abs(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_101 + 256u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).SampleGrad(_65, _q1_uv, _q1_ddx, _q1_ddy).x);
                                 precise float _931 = _930 * _921;
                                 precise float _932 = _930 * _925;
                                 precise float _933 = _930 * _928;
@@ -9401,13 +9579,6 @@ void comp_main()
                                 precise float _25581 = _25580 + (-1.0f);
                                 float _25582 = asfloat(_25471);
                                 precise float _25583 = _25582 + _25582;
-                                uint _25586 = WaveGetLaneIndex() & 4294967292u;
-                                float _25595 = asfloat(QuadReadLaneAt(_25517, 0u));
-                                float _25596 = asfloat(QuadReadLaneAt(_25520, 0u));
-                                precise float _25601 = asfloat(QuadReadLaneAt(_25517, 1u)) - _25595;
-                                precise float _25602 = asfloat(QuadReadLaneAt(_25517, 2u)) - _25595;
-                                precise float _25603 = asfloat(QuadReadLaneAt(_25520, 1u)) - _25596;
-                                precise float _25604 = asfloat(QuadReadLaneAt(_25520, 2u)) - _25596;
                                 uint _25615 = asuint(asfloat(table_lists.Load<uint>((_25476 >> 2u) * 4 + 0)));
                                 bool _25617 = (_25615 >> 31u) != 0u;
                                 uint _25620 = _25617 ? (_25615 << 4u) : 0u;
@@ -9455,7 +9626,7 @@ void comp_main()
                                 precise float _25802 = _25801 + _25793;
                                 precise float _25803 = _25666.z + _25795;
                                 precise float _25804 = asfloat(heap_ByteAddressBuffer(_25537).Load<uint>((min(((_25702 < _25546) ? 24u : _25702), 2147483584u) >> 2u) * 4 + 0)) + _25798;
-                                float _25805 = abs(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_101 + 256u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).SampleGrad(_65, float2(_25516, _25519), float2(_25601, _25603), float2(_25602, _25604)).x);
+                                float _25805 = abs(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_101 + 256u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).SampleGrad(_65, _q2_uv, _q2_ddx, _q2_ddy).x);
                                 precise float _25806 = _25805 * _25796;
                                 precise float _25807 = _25805 * _25800;
                                 precise float _25808 = _25805 * _25803;
@@ -16928,13 +17099,6 @@ void comp_main()
                             precise float _50146 = _50145 + (-1.0f);
                             float _50147 = asfloat(_50036);
                             precise float _50148 = _50147 + _50147;
-                            uint _50151 = WaveGetLaneIndex() & 4294967292u;
-                            float _50160 = asfloat(QuadReadLaneAt(_50082, 0u));
-                            float _50161 = asfloat(QuadReadLaneAt(_50085, 0u));
-                            precise float _50166 = asfloat(QuadReadLaneAt(_50082, 1u)) - _50160;
-                            precise float _50167 = asfloat(QuadReadLaneAt(_50082, 2u)) - _50160;
-                            precise float _50168 = asfloat(QuadReadLaneAt(_50085, 1u)) - _50161;
-                            precise float _50169 = asfloat(QuadReadLaneAt(_50085, 2u)) - _50161;
                             uint _50180 = asuint(asfloat(table_lists.Load<uint>((_50041 >> 2u) * 4 + 0)));
                             bool _50182 = (_50180 >> 31u) != 0u;
                             uint _50185 = _50182 ? (_50180 << 4u) : 0u;
@@ -16982,7 +17146,7 @@ void comp_main()
                             precise float _50367 = _50366 + _50358;
                             precise float _50368 = _50231.z + _50360;
                             precise float _50369 = asfloat(heap_ByteAddressBuffer(_50102).Load<uint>((min(((_50267 < _50111) ? 24u : _50267), 2147483584u) >> 2u) * 4 + 0)) + _50363;
-                            float _50370 = abs(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_101 + 256u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).SampleGrad(_65, float2(_50081, _50084), float2(_50166, _50168), float2(_50167, _50169)).x);
+                            float _50370 = abs(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_101 + 256u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).SampleGrad(_65, _q3_uv, _q3_ddx, _q3_ddy).x);
                             precise float _50371 = _50370 * _50361;
                             precise float _50372 = _50370 * _50365;
                             precise float _50373 = _50370 * _50368;

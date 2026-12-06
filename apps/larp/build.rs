@@ -99,7 +99,7 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<u32>) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<u32>, diagnostics: bool) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug"]);
@@ -107,6 +107,9 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    if diagnostics {
+        command.arg("-DRT_DIAGNOSTICS");
     }
     let run = command
         .arg(from)
@@ -134,10 +137,18 @@ fn replacements() {
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
+    let diagnostics = std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some();
+    let stamp = repo.join("target").join(".shader-replace-diagnostics");
+    let want_mode = if diagnostics { "1" } else { "0" };
+    let mode_matches = std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == want_mode);
+    if !mode_matches {
+        let _ = std::fs::remove_file(&stamp);
+    }
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_DIAGNOSTICS");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
@@ -179,7 +190,7 @@ fn replacements() {
             }
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            if mode_matches && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
             jobs.push((path.as_path(), to, profile, uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 })));
@@ -194,7 +205,7 @@ fn replacements() {
             .into_iter()
             .partition(|(from, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
         for (from, to, profile, heap_size) in serial_jobs {
-            if let Err(e) = compile(&compiler, from, &to, profile, heap_size) {
+            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, diagnostics) {
                 failed.push(e);
             }
         }
@@ -210,7 +221,7 @@ fn replacements() {
                             let Some(&(from, ref to, profile, heap_size)) = parallel_jobs_list.get(index) else {
                                 break;
                             };
-                            if let Err(e) = compile(&compiler, from, to, profile, heap_size) {
+                            if let Err(e) = compile(&compiler, from, to, profile, heap_size, diagnostics) {
                                 compile_failed.lock().unwrap().push((index, e));
                             }
                         }
@@ -223,4 +234,7 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    if !mode_matches {
+        std::fs::write(&stamp, want_mode).unwrap_or_else(|e| panic!("{}: {e}", stamp.display()));
+    }
 }

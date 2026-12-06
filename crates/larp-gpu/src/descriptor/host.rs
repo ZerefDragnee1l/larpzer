@@ -90,6 +90,10 @@ pub(crate) struct HostHeap {
     /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
+    /// Last non-null view's null-descriptor kind (`null_kind_for(&view)`), so
+    /// [`HostHeap::sweep_stale_kept`] preserves CBV / buffer SRV / buffer UAV
+    /// descriptor types when replacing a stale static slot with a null view.
+    view_null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -151,6 +155,21 @@ pub(crate) struct HostHeap {
 /// and no record of another kind can: their generations carry the kind's
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
+
+/// Whether a slot's `made` record names a `VIEWS` table entry whose generation
+/// has advanced since the slot was written (`descriptor::forget`).
+fn is_stale_table_made(made: u64, generations: &[u32]) -> bool {
+    if made == 0 || made == REMADE_AWAY {
+        return false;
+    }
+    let i = made as u32;
+    let generation = (made >> 32) as u32;
+    if (generation >> super::KIND_SHIFT) != 0 {
+        return false;
+    }
+    // Entries beyond our snapshot were created concurrently after it; treat as live.
+    generations.get(i as usize).is_some_and(|&current| current != generation)
+}
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +307,23 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+/// Number of attempts for a descriptor-heap probe. A transient allocation
+/// failure must not make the host discard its wide replacement-shader variant.
+const VIEW_HEAP_PROBE_ATTEMPTS: usize = 2;
+
+/// Retries one descriptor-heap probe to tolerate a transient allocation failure.
+fn probe_view_heap_size(fits: &mut impl FnMut(u32) -> bool, count: u32) -> bool {
+    (0..VIEW_HEAP_PROBE_ATTEMPTS).any(|_| fits(count))
+}
+
+/// The replacement shaders bake their heap layout at build time, so only the
+/// portable and wide variants are valid. Verify the wide heap twice before
+/// selecting its matching DXIL; otherwise keep the portable layout.
+fn wide_view_heap_available(mut fits: impl FnMut(u32) -> bool) -> bool {
+    probe_view_heap_size(&mut fits, UNCAPPED_VIEWS)
+        && probe_view_heap_size(&mut fits, UNCAPPED_VIEWS)
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -316,10 +352,20 @@ pub(crate) fn probe_view_limit() {
                         NodeMask: 0,
                     })
             };
-            made.is_ok()
+            match made {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::debug!(
+                        views = count,
+                        hresult = format_args!("{:#x}", error.code().0 as u32),
+                        "host view heap probe failed"
+                    );
+                    false
+                }
+            }
         };
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
+        let views = if missing_wide_variants == 0 && wide_view_heap_available(fits) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
@@ -544,6 +590,9 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             null_kind: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
+                .collect(),
+            view_null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: if sampler {
@@ -1470,10 +1519,57 @@ impl HostHeap {
                     }
                 }
             }
-            for old in to_retire {
-                crate::host::retire(old);
+            if !to_retire.is_empty() {
+                crate::host::retire_release(0, to_retire);
             }
         }
+    }
+
+    /// Replaces static title slots whose view-table entry has been forgotten
+    /// (`descriptor::forget`) with a valid null view and retires their pinned
+    /// `ID3D12Resource` COM references so released textures/buffers and freed
+    /// alias-pool heaps can be reclaimed from VRAM.
+    pub(super) fn sweep_stale_kept(&self, heap_start: u64, step: u64, generations: &[u32]) -> usize {
+        if self.sampler {
+            return 0;
+        }
+        let mut cleared = 0usize;
+        let mut to_retire = Vec::new();
+        for index in 0..self.count {
+            let made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            if !is_stale_table_made(made, generations) {
+                continue;
+            }
+            let _guard = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) != made {
+                continue;
+            }
+            let kind = self.view_null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            let written_kind = write_null_kind(kind, self.cpu(index));
+            self.set_shift(index, 0);
+            #[cfg(feature = "diagnostics")]
+            self.set_null_why(index, 0);
+            self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+            self.null_kind[index as usize].store(written_kind, std::sync::atomic::Ordering::Relaxed);
+            if let Some(stripe) = self.kept_stripe(index) {
+                let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
+                if !map.is_empty()
+                    && let Some(old) = map.remove(&index)
+                {
+                    to_retire.push(old);
+                }
+            }
+            self.note_buffer(index, None);
+            crate::texevents::not_shown(heap_start + u64::from(index) * step);
+            cleared += 1;
+        }
+        if !to_retire.is_empty() {
+            crate::host::retire_release(0, to_retire);
+        }
+        cleared
     }
 
     /// Why slot `index` reads nothing although made from a placed texture
@@ -1522,7 +1618,13 @@ impl HostHeap {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let kept = make(view, self.cpu(index));
+        // A sampler's record in a view heap is never made (`sampler_in_views`):
+        // the null-view path below covers it.
+        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a list") {
+            None
+        } else {
+            make(view, self.cpu(index))
+        };
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
@@ -2030,24 +2132,35 @@ impl HostHeap {
                     (Some(_), None) => {}
                 }
                 event.map(|(kept, _)| (kept, 0))
+            } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+                None
             } else {
                 make(&view, self.cpu(index))
             };
             let mut skip_keep_none = false;
-            if kept.is_none() && !self.sampler {
-                let wanted = null_kind_for(&view);
-                if crate::perf_flags::opt_view_mirror()
-                    && prev_made == 0
-                    && wanted != NULL_KIND_OTHER
-                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
-                {
-                    skip_keep_none = true;
-                } else {
-                    null_for(&view, self.cpu(index));
-                    self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
+            if kept.is_none() {
+                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                if !self.sampler {
+                    let wanted = null_kind_for(&view);
+                    if crate::perf_flags::opt_view_mirror()
+                        && prev_made == 0
+                        && wanted != NULL_KIND_OTHER
+                        && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
+                    {
+                        skip_keep_none = true;
+                    } else {
+                        null_for(&view, self.cpu(index));
+                        self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-            } else if kept.is_some() {
+            } else {
                 self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+                if !self.sampler {
+                    self.view_null_kind[index as usize].store(
+                        normalized_null_kind(null_kind_for(&view)),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -2372,6 +2485,26 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(crate::shadow::Found, u64, u64
 /// found by: the whole buffer, or the range the view reads.
 pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64, u64), (u64, u64))> {
     buffer_copy_watched(view)?.0
+}
+
+/// Resolves the host copy for `view` reusing `made_copy` (already looked up
+/// by [`make_staged`] via `buffer_extent`), falling back to [`buffer_copy_by`]
+/// only if the view's read range starts past its buffer's extent.
+pub(super) fn buffer_copy_from_made(
+    view: &View,
+    made_copy: Option<(crate::shadow::Found, u64, u64)>,
+) -> Option<((crate::shadow::Found, u64, u64), (u64, u64))> {
+    let (address, len) = buffer_range(view)?;
+    if len == 0 {
+        return None;
+    }
+    if let Some((shadow, base, width)) = made_copy
+        && address >= base
+        && address - base < width.max(1)
+    {
+        return Some(((shadow, address, len), (base, width)));
+    }
+    buffer_copy_by(view)
 }
 
 /// The host copy as [`buffer_copy_by`] gives it, if the view's memory has
@@ -2725,13 +2858,13 @@ fn buffer_srv(
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Kept, u32)> {
+) -> Option<(Kept, u32, crate::shadow::Found)> {
     let Some(shadow) = crate::shadow::found(address, len) else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
     let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
-    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
+    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift, shadow))
 }
 
 /// Why a placed shader view of a buffer has no [`fed_bytes`].
@@ -2938,7 +3071,7 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     track_shows: bool,
-) -> Option<(Kept, u32)> {
+) -> Option<(Kept, u32, crate::shadow::Found)> {
     use buffer_null as w;
     let Some(shadow) = crate::shadow::found(address, len) else {
         null_buffer(w::NO_COPY);
@@ -3054,7 +3187,7 @@ fn buffer_uav(
         window.map(|w| w.2),
         offset,
     );
-    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
+    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift, shadow))
 }
 
 /// Whether the mips and slices a view names are ones `texture` has.
@@ -3317,12 +3450,42 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// A sampler's record in a heap of views: the title's view heap lies in
+/// its frame allocator memory, so a slot can hold a sampler record left
+/// from earlier use. D3D12 allows `CreateSampler` only in a sampler heap;
+/// on AMD (RX 9070 XT) it writes over a CPU descriptor entry in a
+/// GPU-invisible heap, and the later copy faults. A sampler is never read
+/// through a view-heap slot, so give a null view there instead.
+/// Ported from ReVIctory c8e29fa (staticman256, 2026-12-03,
+/// victory-gpu/src/descriptor/host.rs).
+fn sampler_in_views(view: &View, place: &'static str) -> bool {
+    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
+    }
+    true
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, and for a raw buffer view the bytes by which it begins before
 /// the title's view (`raw_window`; 0 for any other view), which the slot's
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_with(view, at, true).map(|(kept, shift, _)| (kept, shift))
+}
+
+/// Like [`make`], also returning the buffer shadow copy and extent `(base, width)`
+/// looked up during buffer view creation so staging avoids a duplicate lookup.
+#[allow(clippy::type_complexity)]
+pub(super) fn make_staged(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(Kept, u32, Option<(crate::shadow::Found, u64, u64)>)> {
     make_with(view, at, true)
 }
 
@@ -3333,10 +3496,15 @@ pub(crate) fn make_uav(view: &View, cpu_at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Opti
     if !matches!(view, View::Unordered(..) | View::Placed(true, ..)) || crate::texevents::takes(view) {
         return None;
     }
-    make_with(view, cpu_at, false).and_then(|(kept, _)| kept)
+    make_with(view, cpu_at, false).and_then(|(kept, _, _)| kept)
 }
 
-fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) -> Option<(Kept, u32)> {
+#[allow(clippy::type_complexity)]
+fn make_with(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    track_shows: bool,
+) -> Option<(Kept, u32, Option<(crate::shadow::Found, u64, u64)>)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3357,7 +3525,7 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
-            Some((Some(shadow.buffer.clone()), 0))
+            Some((Some(shadow.buffer.clone()), 0, None))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -3405,11 +3573,13 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
                     )
                 };
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
-                Some((Some(texture.clone()), 0))
+                Some((Some(texture.clone()), 0, None))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at)
+                let address = data as u64;
+                buffer_srv(address, len, srv_desc(desc), at)
+                    .map(|(kept, shift, shadow)| (kept, shift, Some((shadow, address, len))))
             } else {
                 None
             }
@@ -3419,7 +3589,9 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             let Some(copy) = crate::resource::host_copy(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, track_shows)
+                        let address = data as u64;
+                        buffer_uav(address, len, uav_desc(desc), at, track_shows)
+                            .map(|(kept, shift, shadow)| (kept, shift, Some((shadow, address, len))))
                     }
                     _ => None,
                 };
@@ -3477,7 +3649,7 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             if track_shows {
                 crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
             }
-            Some((Some(texture.clone()), 0))
+            Some((Some(texture.clone()), 0, None))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -3488,17 +3660,17 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some((None, 0))
+            Some((None, 0, None))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some((None, 0))
+            Some((None, 0, None))
         }
         View::Placed(unordered, resource, desc) => {
             if crate::texevents::takes(view) {
-                return make_event(view, at).map(|(kept, _)| (kept, 0));
+                return make_event(view, at).map(|(kept, _)| (kept, 0, None));
             }
             if let Some(view) = placed_texture_with(view, true) {
                 let made = make_with(&view, at, track_shows);
@@ -3532,8 +3704,10 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
                 buffer_uav(address, len, uav_desc(words), at, track_shows)
+                    .map(|(kept, shift, shadow)| (kept, shift, Some((shadow, address, len))))
             } else {
                 buffer_srv(address, len, srv_desc(words), at)
+                    .map(|(kept, shift, shadow)| (kept, shift, Some((shadow, address, len))))
             }
         }
     }
@@ -3780,6 +3954,71 @@ pub(crate) mod texture_check {
             );
         }
     }
+}
+
+/// Normalizes a slot's null descriptor kind to one supported by [`write_null_kind`].
+fn normalized_null_kind(kind: u8) -> u8 {
+    match kind {
+        NULL_KIND_CBV
+        | NULL_KIND_BUF_SRV
+        | NULL_KIND_BUF_UAV
+        | NULL_KIND_BUF_UAV_RAW
+        | NULL_KIND_BUF_UAV_FLOAT => kind,
+        _ => NULL_KIND_DEFAULT_SRV,
+    }
+}
+
+/// Writes a null descriptor matching `kind` (CBV, buffer SRV, buffer UAV, or
+/// default 2D SRV) at `at` and returns the normalized `NULL_KIND_*` written.
+fn write_null_kind(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> u8 {
+    let kind = normalized_null_kind(kind);
+    let Some(host) = host() else { return kind };
+    match kind {
+        NULL_KIND_CBV => {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null view.
+            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+            crate::shows::wrote(at, None, "null");
+        }
+        NULL_KIND_BUF_SRV => null_buffer_view(at),
+        NULL_KIND_BUF_UAV | NULL_KIND_BUF_UAV_RAW | NULL_KIND_BUF_UAV_FLOAT => {
+            let desc = match kind {
+                NULL_KIND_BUF_UAV_RAW => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            NumElements: 1,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                },
+                NULL_KIND_BUF_UAV_FLOAT => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    ..Default::default()
+                },
+                _ => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    ..Default::default()
+                },
+            };
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+            crate::shows::wrote(at, None, "null");
+        }
+        _ => null_view(at),
+    }
+    kind
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
@@ -4082,6 +4321,103 @@ impl Drop for HostHeap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_heap_probe_uses_only_the_installed_wide_variant_size() {
+        let mut probes = Vec::new();
+        assert!(wide_view_heap_available(|count| {
+            probes.push(count);
+            count == UNCAPPED_VIEWS
+        }));
+        assert_eq!(probes.as_slice(), &[UNCAPPED_VIEWS, UNCAPPED_VIEWS]);
+    }
+
+    #[test]
+    fn view_heap_probe_retries_a_transient_wide_heap_failure() {
+        let mut transient_failure = true;
+        let mut probes = Vec::new();
+        assert!(wide_view_heap_available(|count| {
+            probes.push(count);
+            if transient_failure {
+                transient_failure = false;
+                false
+            } else {
+                true
+            }
+        }));
+        assert_eq!(
+            probes.as_slice(),
+            &[UNCAPPED_VIEWS, UNCAPPED_VIEWS, UNCAPPED_VIEWS]
+        );
+    }
+
+    #[test]
+    fn view_heap_probe_rechecks_the_wide_heap_before_selecting_its_variant() {
+        let mut attempts = 0;
+        assert!(!wide_view_heap_available(|_| {
+            attempts += 1;
+            attempts == 1
+        }));
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn view_heap_probe_keeps_the_portable_variant_when_wide_creation_fails() {
+        let views = if wide_view_heap_available(|_| false) {
+            UNCAPPED_VIEWS
+        } else {
+            PORTABLE_VIEWS
+        };
+        assert_eq!(views, PORTABLE_VIEWS);
+    }
+
+    #[test]
+    fn view_heap_probe_keeps_the_wide_ceiling_when_creation_succeeds() {
+        let views = if wide_view_heap_available(|_| true) {
+            UNCAPPED_VIEWS
+        } else {
+            PORTABLE_VIEWS
+        };
+        assert_eq!(views, UNCAPPED_VIEWS);
+    }
+
+    #[test]
+    fn stale_table_made_matches_only_forgotten_table_entries() {
+        let gens = [1u32, 3u32, 5u32];
+        let pack = |i: u32, g: u32| u64::from(i) | (u64::from(g) << 32);
+
+        // Empty and REMADE_AWAY sentinels are never stale.
+        assert!(!is_stale_table_made(0, &gens));
+        assert!(!is_stale_table_made(REMADE_AWAY, &gens));
+
+        // Live table entries (generation matches) are not stale.
+        assert!(!is_stale_table_made(pack(0, 1), &gens));
+        assert!(!is_stale_table_made(pack(1, 3), &gens));
+
+        // Forgotten table entries (generation advanced) are stale.
+        assert!(is_stale_table_made(pack(1, 2), &gens));
+        assert!(is_stale_table_made(pack(2, 4), &gens));
+
+        // Entries created after the snapshot (out of bounds) are treated as live.
+        assert!(!is_stale_table_made(pack(3, 1), &gens));
+
+        // Non-table kinds (CONSTANT, PLACED, MIP) have kind bits set and are skipped.
+        let non_table_gen = (1u32 << super::super::KIND_SHIFT) | 1;
+        assert!(!is_stale_table_made(pack(0, non_table_gen), &gens));
+        let placed_gen = (2u32 << super::super::KIND_SHIFT) | 1;
+        assert!(!is_stale_table_made(pack(1, placed_gen), &gens));
+    }
+
+    #[test]
+    fn normalized_null_kind_preserves_cbv_and_buffer_view_types() {
+        assert_eq!(normalized_null_kind(NULL_KIND_CBV), NULL_KIND_CBV);
+        assert_eq!(normalized_null_kind(NULL_KIND_BUF_SRV), NULL_KIND_BUF_SRV);
+        assert_eq!(normalized_null_kind(NULL_KIND_BUF_UAV), NULL_KIND_BUF_UAV);
+        assert_eq!(normalized_null_kind(NULL_KIND_BUF_UAV_RAW), NULL_KIND_BUF_UAV_RAW);
+        assert_eq!(normalized_null_kind(NULL_KIND_BUF_UAV_FLOAT), NULL_KIND_BUF_UAV_FLOAT);
+        assert_eq!(normalized_null_kind(NULL_KIND_DEFAULT_SRV), NULL_KIND_DEFAULT_SRV);
+        assert_eq!(normalized_null_kind(NULL_KIND_OTHER), NULL_KIND_DEFAULT_SRV);
+    }
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
@@ -4462,7 +4798,14 @@ mod tests {
             for dimension in 2..=10 {
                 let desc = null_like_desc(&[format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
                 assert!(float(desc), "format {format}, dimension {dimension}");
-                assert_eq!(desc.ViewDimension.0 as u32, dimension);
+                // `srv_desc` promotes single cubes (9) to 1-cube arrays (10)
+                // to match translated DXIL `TextureCubeArray` handles.
+                let expected = if dimension == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 {
+                    D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32
+                } else {
+                    dimension
+                };
+                assert_eq!(desc.ViewDimension.0 as u32, expected);
             }
             // No dimension, a buffer, a structure: the 2D null of `null_view`.
             for dimension in [0, 1, 11] {

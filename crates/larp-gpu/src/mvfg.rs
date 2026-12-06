@@ -552,7 +552,7 @@ impl Context {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
+                    dispatch(CLEAR, table, &c, self.level_size[0]);
                     dispatch(KEYS, table, &c, f.render);
                     dispatch(SCATTER, table, &c, f.render);
                     for l in 0..LEVELS {

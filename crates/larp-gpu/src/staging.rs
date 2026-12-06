@@ -48,8 +48,8 @@ pub(crate) struct Piece {
 }
 
 /// One arena of upload memory.
-struct Arena {
-    buffer: ID3D12Resource,
+struct Arena<R = ID3D12Resource> {
+    buffer: R,
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
@@ -65,133 +65,54 @@ struct Arena {
 /// Idle arenas evicted under a [`Staging`] lock, to be dropped after releasing the lock.
 pub(crate) struct Trimmed(#[allow(dead_code)] Vec<Arena>);
 
-/// A user's arenas.
-pub(crate) struct Staging {
-    arenas: Vec<Option<Arena>>,
+struct StagingCore<R> {
+    arenas: Vec<Option<Arena<R>>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
-    /// The name its arenas are given on the host.
-    name: &'static str,
-    /// Told of every upload buffer made: whether an arena, and its bytes.
-    made: fn(bool, u64),
+    /// Idle arenas evicted inside cut paths, deferred so callers never drop
+    /// 16 MiB `ID3D12Resource` COM references while holding their mutex.
+    evicted: Vec<Arena<R>>,
 }
 
-// SAFETY: the arenas' mappings are written only by the holder of the
-// `Staging` (each user keeps it behind its own lock); D3D12 objects are
-// free-threaded.
-unsafe impl Send for Staging {}
-
-impl Staging {
-    /// No arenas yet. `name`: what its arenas are called on the host;
-    /// `made`: told of each upload buffer made (whether an arena, bytes).
-    pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+impl<R> StagingCore<R> {
+    const fn new() -> Self {
+        Self { arenas: Vec::new(), current: None, evicted: Vec::new() }
     }
 
-    /// Upload memory for `len` bytes: from an arena, or a buffer of its own
-    /// over [`ARENA_PIECE_MOST`]. Makes nothing: where that takes upload
-    /// memory not yet made, what is wanted, which the caller makes with its
-    /// lock let go and cuts from with [`Staging::cut_with`].
-    pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
-        let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
-            return Err(want(true));
-        }
-        let piece = len.max(1).next_multiple_of(16);
+    fn try_prepare_cut(&mut self, piece: u64, finished: u64) -> bool {
         let need_new = self
             .current
             .is_none_or(|i| self.arenas[i].as_ref().is_none_or(|a| a.used + piece > ARENA));
         if need_new {
-            let finished = crate::host::finished();
             let current = self.current;
             let free = self.arenas.iter().enumerate().position(|(i, slot)| {
                 Some(i) != current && slot.as_ref().is_some_and(|a| a.waiting == 0 && a.sent_in <= finished)
             });
             let Some(i) = free else {
-                return Err(want(false));
+                return false;
             };
             self.arenas[i].as_mut().expect("free slot holds an arena").used = 0;
             self.current = Some(i);
-            let _ = self.trim_idle_inner(finished, None);
+            let evicted = self.trim_idle_inner(finished, None);
+            self.evicted.extend(evicted);
         } else if self.arenas.len() > MAX_IDLE_ARENAS + 1 {
-            let _ = self.trim_idle_inner(crate::host::finished(), None);
+            let evicted = self.trim_idle_inner(finished, None);
+            self.evicted.extend(evicted);
         }
-        Ok(self.cut_current(piece))
+        true
     }
 
-    /// Upload memory for `len` bytes from `made` (a [`Want`]'s, made with
-    /// no lock held): a buffer of its own is the piece; for an arena, free
-    /// arenas and the current arena are re-checked under the lock first,
-    /// and `made` is only added if none can hold the piece (otherwise `made`
-    /// is dropped). `Err(made)`, with nothing changed, where `made` cannot
-    /// hold the piece (an arena for a piece over [`ARENA_PIECE_MOST`], a
-    /// buffer of its own shorter than `len`): never for the `len` of the
-    /// [`Want`] it was made for.
-    pub(crate) fn cut_with(&mut self, len: u64, made: Made) -> Result<Piece, Made> {
-        if made.own {
-            if made.len < len {
-                return Err(made);
-            }
-            return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
-        }
-        if len > ARENA_PIECE_MOST {
-            return Err(made);
-        }
-        if let Ok(piece) = self.cut(len) {
-            return Ok(piece);
-        }
-        let arena = Arena {
-            buffer: made.buffer,
-            data: made.data,
-            used: 0,
-            waiting: 0,
-            sent_in: 0,
-            last_used_ms: crate::host::coarse_ms(),
-        };
-        let i = match self.arenas.iter().position(Option::is_none) {
-            Some(i) => {
-                self.arenas[i] = Some(arena);
-                i
-            }
-            None => {
-                self.arenas.push(Some(arena));
-                self.arenas.len() - 1
-            }
-        };
-        self.current = Some(i);
-        let piece = len.max(1).next_multiple_of(16);
-        Ok(self.cut_current(piece))
+    fn take_evicted(&mut self) -> Vec<Arena<R>> {
+        std::mem::take(&mut self.evicted)
     }
 
-    /// Tries [`Staging::cut`] first under the lock, then [`Staging::cut_with`]
-    /// of `made` where there is some and it holds the piece. What of `made`
-    /// is not used stays in it, for the caller to drop with its lock let go.
-    pub(crate) fn cut_from(&mut self, len: u64, made: &mut Option<Made>) -> Result<Piece, Want> {
-        let want = match self.cut(len) {
-            Ok(piece) => return Ok(piece),
-            Err(want) => want,
-        };
-        let Some(m) = made.take() else {
-            return Err(want);
-        };
-        match self.cut_with(len, m) {
-            Ok(piece) => Ok(piece),
-            Err(m) => {
-                *made = Some(m);
-                Err(want)
-            }
-        }
+    fn trim_idle_with_evicted(&mut self, finished: u64, age_limit: Option<(u64, u64)>) -> Vec<Arena<R>> {
+        let mut dropped = std::mem::take(&mut self.evicted);
+        dropped.extend(self.trim_idle_inner(finished, age_limit));
+        dropped
     }
 
-    /// Drops idle arenas beyond [`MAX_IDLE_ARENAS`] or unused for `max_idle_ms`
-    /// without shifting indices of retained arenas; returns evicted arenas to be
-    /// dropped outside the caller's lock.
-    pub(crate) fn trim_idle(&mut self, finished: u64, now_ms: u64, max_idle_ms: u64) -> Trimmed {
-        Trimmed(self.trim_idle_inner(finished, Some((now_ms, max_idle_ms))))
-    }
-
-    fn trim_idle_inner(&mut self, finished: u64, age_limit: Option<(u64, u64)>) -> Vec<Arena> {
+    fn trim_idle_inner(&mut self, finished: u64, age_limit: Option<(u64, u64)>) -> Vec<Arena<R>> {
         let mut idle = 0usize;
         let mut dropped = Vec::new();
         let current = self.current;
@@ -225,12 +146,128 @@ impl Staging {
         }
         dropped
     }
+}
+
+/// A user's arenas.
+pub(crate) struct Staging {
+    core: StagingCore<ID3D12Resource>,
+    /// The name its arenas are given on the host.
+    name: &'static str,
+    /// Told of every upload buffer made: whether an arena, and its bytes.
+    made: fn(bool, u64),
+}
+
+// SAFETY: the arenas' mappings are written only by the holder of the
+// `Staging` (each user keeps it behind its own lock); D3D12 objects are
+// free-threaded.
+unsafe impl Send for Staging {}
+
+impl Staging {
+    /// No arenas yet. `name`: what its arenas are called on the host;
+    /// `made`: told of each upload buffer made (whether an arena, bytes).
+    pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
+        Staging { core: StagingCore::new(), name, made }
+    }
+
+    /// Upload memory for `len` bytes: from an arena, or a buffer of its own
+    /// over [`ARENA_PIECE_MOST`]. Makes nothing: where that takes upload
+    /// memory not yet made, what is wanted, which the caller makes with its
+    /// lock let go and cuts from with [`Staging::cut_with`].
+    pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
+        let (name, made) = (self.name, self.made);
+        let want = |own| Want { len, own, name, made };
+        if len > ARENA_PIECE_MOST {
+            return Err(want(true));
+        }
+        let piece = len.max(1).next_multiple_of(16);
+        if !self.core.try_prepare_cut(piece, crate::host::finished()) {
+            return Err(want(false));
+        }
+        Ok(self.cut_current(piece))
+    }
+
+    /// Upload memory for `len` bytes from `made` (a [`Want`]'s, made with
+    /// no lock held): a buffer of its own is the piece; for an arena, free
+    /// arenas and the current arena are re-checked under the lock first,
+    /// and `made` is only added if none can hold the piece (otherwise `made`
+    /// is dropped). `Err(made)`, with nothing changed, where `made` cannot
+    /// hold the piece (an arena for a piece over [`ARENA_PIECE_MOST`], a
+    /// buffer of its own shorter than `len`): never for the `len` of the
+    /// [`Want`] it was made for.
+    pub(crate) fn cut_with(&mut self, len: u64, made: Made) -> Result<Piece, Made> {
+        if made.own {
+            if made.len < len {
+                return Err(made);
+            }
+            return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
+        }
+        if len > ARENA_PIECE_MOST {
+            return Err(made);
+        }
+        if let Ok(piece) = self.cut(len) {
+            return Ok(piece);
+        }
+        let arena = Arena {
+            buffer: made.buffer,
+            data: made.data,
+            used: 0,
+            waiting: 0,
+            sent_in: 0,
+            last_used_ms: crate::host::coarse_ms(),
+        };
+        let i = match self.core.arenas.iter().position(Option::is_none) {
+            Some(i) => {
+                self.core.arenas[i] = Some(arena);
+                i
+            }
+            None => {
+                self.core.arenas.push(Some(arena));
+                self.core.arenas.len() - 1
+            }
+        };
+        self.core.current = Some(i);
+        let piece = len.max(1).next_multiple_of(16);
+        Ok(self.cut_current(piece))
+    }
+
+    /// Tries [`Staging::cut`] first under the lock, then [`Staging::cut_with`]
+    /// of `made` where there is some and it holds the piece. What of `made`
+    /// is not used stays in it, for the caller to drop with its lock let go.
+    pub(crate) fn cut_from(&mut self, len: u64, made: &mut Option<Made>) -> Result<Piece, Want> {
+        let want = match self.cut(len) {
+            Ok(piece) => return Ok(piece),
+            Err(want) => want,
+        };
+        let Some(m) = made.take() else {
+            return Err(want);
+        };
+        match self.cut_with(len, m) {
+            Ok(piece) => Ok(piece),
+            Err(m) => {
+                *made = Some(m);
+                Err(want)
+            }
+        }
+    }
+
+    /// Drops idle arenas beyond [`MAX_IDLE_ARENAS`] or unused for `max_idle_ms`
+    /// without shifting indices of retained arenas; returns evicted arenas to be
+    /// dropped outside the caller's lock.
+    pub(crate) fn trim_idle(&mut self, finished: u64, now_ms: u64, max_idle_ms: u64) -> Trimmed {
+        Trimmed(self.core.trim_idle_with_evicted(finished, Some((now_ms, max_idle_ms))))
+    }
+
+    /// Takes any arenas previously evicted inside [`Staging::cut`] so the
+    /// caller can drop them after releasing its lock.
+    pub(crate) fn take_evicted(&mut self) -> Trimmed {
+        Trimmed(self.core.take_evicted())
+    }
 
     /// A piece of `piece` bytes (on 16) from the current arena, which has
     /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
-        let i = self.current.expect("an arena with room is current");
-        let a = self.arenas[i].as_mut().expect("current slot holds an arena");
+        let i = self.core.current.expect("an arena with room is current");
+        let a = self.core.arenas[i].as_mut().expect("current slot holds an arena");
         let at = a.used;
         a.used += piece;
         a.waiting += 1;
@@ -243,7 +280,7 @@ impl Staging {
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
-        if let Some(a) = arena.and_then(|i| self.arenas.get_mut(i)).and_then(Option::as_mut) {
+        if let Some(a) = arena.and_then(|i| self.core.arenas.get_mut(i)).and_then(Option::as_mut) {
             a.waiting = a.waiting.saturating_sub(1);
             a.sent_in = a.sent_in.max(number);
         }
@@ -281,4 +318,77 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::{Arena, MAX_IDLE_ARENAS, StagingCore};
+
+    struct TrackedResource {
+        lock_held: Arc<AtomicBool>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedResource {
+        fn drop(&mut self) {
+            assert!(
+                !self.lock_held.load(Ordering::Acquire),
+                "evicted staging arena was dropped while the staging lock was still held"
+            );
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn synthetic_arena(
+        lock_held: &Arc<AtomicBool>,
+        dropped: &Arc<AtomicUsize>,
+        sent_in: u64,
+        last_used_ms: u64,
+    ) -> Arena<TrackedResource> {
+        Arena {
+            buffer: TrackedResource { lock_held: Arc::clone(lock_held), dropped: Arc::clone(dropped) },
+            data: std::ptr::null_mut(),
+            used: 0,
+            waiting: 0,
+            sent_in,
+            last_used_ms,
+        }
+    }
+
+    #[test]
+    fn evicted_arenas_drop_only_after_staging_lock_is_released() {
+        let lock_held = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let core = Mutex::new(StagingCore::<TrackedResource>::new());
+
+        let (cut_evicted, trim_evicted) = {
+            let mut guard = core.lock().unwrap();
+            lock_held.store(true, Ordering::Release);
+            for i in 0..MAX_IDLE_ARENAS + 2 {
+                guard.arenas.push(Some(synthetic_arena(&lock_held, &dropped, 1, 100 + i as u64)));
+            }
+            // Cut from slot 0 while > MAX_IDLE_ARENAS idle arenas exist, then expire the rest.
+            guard.current = Some(0);
+            assert!(guard.try_prepare_cut(16, 1));
+            let cut_evicted = guard.take_evicted();
+            assert_eq!(cut_evicted.len(), 1);
+            assert_eq!(dropped.load(Ordering::Acquire), 0);
+
+            let trim_evicted = guard.trim_idle_with_evicted(1, Some((20_000, 1_000)));
+            assert_eq!(trim_evicted.len(), MAX_IDLE_ARENAS + 1);
+            assert_eq!(dropped.load(Ordering::Acquire), 0);
+
+            lock_held.store(false, Ordering::Release);
+            (cut_evicted, trim_evicted)
+        };
+
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+        drop(cut_evicted);
+        assert_eq!(dropped.load(Ordering::Acquire), 1);
+        drop(trim_evicted);
+        assert_eq!(dropped.load(Ordering::Acquire), MAX_IDLE_ARENAS + 2);
+    }
 }

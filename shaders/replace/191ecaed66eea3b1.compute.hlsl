@@ -35,14 +35,13 @@
 //   take more samples and give v7 again for every lane of the console wave in EXEC: the result of a lane
 //   depends on its console wave's other lanes there. The console wave is threads 64 w .. 64 w + 63 of the
 //   group (the group is 16 x 16, x fastest: four rows of 16). Here each thread at that point with its bit
-//   set writes 1 to its wave's word of wave_flags (cleared at the start, before a barrier), a barrier,
-//   and every thread reads its wave's word as the count's test. The code is at the top level, so every
-//   thread meets the barriers: three in all, none in a branch.
+//   set atomically sets its wave's word of wave_flags (cleared at the start, before a barrier), a
+//   barrier, and every thread reads its wave's word as the count's test. Every thread reaches the
+//   barriers, which are at group scope.
 // - 0x7d9c-0x7e68: the count of lanes with VCC (v6 = -1) set, and the first lane's read, OR and write of
 //   the tile's flag word (0x7df0-0x7e68: at the tile's x plus its y times the tiles across, past twice
-//   the tile count; not the word the tile was read from). The word and the value are the same for the whole group; here the first lane of
-//   each host wave that holds such a thread writes it (WaveActiveAnyTrue, WaveIsFirstLane), so no
-//   operation depends on the host's wave width or on how threads are put into host waves.
+//   the tile count; not the word the tile was read from). Each host wave contributes to one group
+//   flag; the group's first thread performs the single read-modify-write for the tile.
 // The prologue (0x00-0x110) and that epilogue are written by hand; the lines between, 0xfc-0x7dc0
 // without 0x104-0x10c, are the console's instructions in order.
 //
@@ -3471,9 +3470,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     // ---- exchange 0: the s_bcnt1 of VCC at 03f88 and its branch, over the console wave of 64 (threads
     // 64 w .. 64 w + 63 of the group): a thread that is at 03f88 with its VCC bit set marks its console
     // wave's word; after the barrier every thread reads its wave's word. ----
-    if (live && vcc) wave_flags[0u * 4u + (gi >> 6u)] = 1u;
+    if (live && vcc) InterlockedOr(wave_flags[gi >> 6u], 1u);
     GroupMemoryBarrierWithGroupSync();
-    bool wave_any0 = wave_flags[0u * 4u + (gi >> 6u)] != 0u;
+    bool wave_any0 = wave_flags[gi >> 6u] != 0u;
     if (live) {
         scc = wave_any0; s16 = scc ? 1u : 0u; // s_bcnt1 of VCC over the console wave: the exchange above // 03f88
         j_0468c = j_0468c || (!scc); live = !(!scc); // 03f8c
@@ -6099,9 +6098,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     // ---- exchange 1: the s_bcnt1 of VCC at 07610 and its branch, over the console wave of 64 (threads
     // 64 w .. 64 w + 63 of the group): a thread that is at 07610 with its VCC bit set marks its console
     // wave's word; after the barrier every thread reads its wave's word. ----
-    if (live && vcc) wave_flags[1u * 4u + (gi >> 6u)] = 1u;
+    if (live && vcc) InterlockedOr(wave_flags[4u + (gi >> 6u)], 1u);
     GroupMemoryBarrierWithGroupSync();
-    bool wave_any1 = wave_flags[1u * 4u + (gi >> 6u)] != 0u;
+    bool wave_any1 = wave_flags[4u + (gi >> 6u)] != 0u;
     if (live) {
         scc = wave_any1; s16 = scc ? 1u : 0u; // s_bcnt1 of VCC over the console wave: the exchange above // 07610
         j_07d14 = j_07d14 || (!scc); live = !(!scc); // 07614

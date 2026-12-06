@@ -67,7 +67,11 @@ float2 mv_of(Texture2D<float4> tex, int2 q, float2 s)
 float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)).x); }
 float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)).x); }
 float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
-float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
+float2 mA(int2 q)
+{
+    const float2 m = mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA);
+    return (rszA.x == rsz.x && rszA.y == rsz.y) ? m : m * (float2(rsz) / float2(max(rszA, uint2(1u, 1u))));
+}
 float3 pq_encode(float3 lin)
 {
     const float3 y = pow(saturate(lin * (80.0 / 10000.0)), 0.1593017578);
@@ -140,10 +144,13 @@ float3 pq_decode(float3 e)
 #elif PASS == 0 // ---------------- clear: keys and level 0 ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
+    uint lw, lh;
+    lvl[0].GetDimensions(lw, lh);
     const int2 o = int2(id.xy);
-    if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
+    if (o.x >= int(lw) || o.y >= int(lh))
         return;
-    keys[uint(o.y) * rsz.x + uint(o.x)] = 0u;
+    if (o.x < int(rsz.x) && o.y < int(rsz.y))
+        keys[uint(o.y) * rsz.x + uint(o.x)] = 0u;
     lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
 }
 #elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
@@ -175,13 +182,12 @@ void splat(float2 pos, uint key, float4 v)
         return;
     // The nearest texel wins a place, but depth is B's, and the road just behind a car has come nearer since the time
     // being generated: depths within 20 % tie (log steps), and of those the slower texel wins - what stands still on
-    // screen is what was in front.
-    uint key = 1u; // the sky (depth 0) still counts
-    if (v.z > 0.0)
-    {
-        const int q = max(int(floor((log2(v.z) + 40.0) * 3.8018)), 0); // 1 / log2(1.2)
-        key = ((uint(q) << 8) | uint(255 - min(int(length(v.xy)), 255))) + 1u;
-    }
+    // screen is what was in front. Encode a unique 16-bit local source coordinate in the low bits so at most one texel
+    // matches `keys[i] == key` in PASS == 3, eliminating non-atomic overwrite shimmer on outlines.
+    const uint inv_speed = 255u - uint(min(int(length(v.xy)), 255));
+    const uint tie = ((uint(o.y) & 0xFFu) << 8) | (uint(o.x) & 0xFFu);
+    const uint band = (v.z > 0.0) ? (uint(clamp(int(floor((log2(v.z) + 40.0) * 3.8018)), 0, 159)) + 2u) : 1u;
+    const uint key = (band << 24) | (inv_speed << 16) | tie;
     splat(float2(o) + (1.0 - t) * v.xy, key, float4(v.xy, v.z, 1.0));
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
@@ -190,15 +196,22 @@ void splat(float2 pos, uint key, float4 v)
     uint sw, sh, dw, dh;
     lvl[level].GetDimensions(sw, sh);
     lvl[level + 1].GetDimensions(dw, dh);
+    const uint2 active_src = min(uint2(sw, sh), max((rsz + ((1u << level) - 1u)) >> level, uint2(1u, 1u)));
+    const uint2 active_dst = min(uint2(dw, dh), max((rsz + ((1u << (level + 1u)) - 1u)) >> (level + 1u), uint2(1u, 1u)));
     const int2 o = int2(id.xy);
     if (o.x >= int(dw) || o.y >= int(dh))
         return;
+    if (o.x >= int(active_dst.x) || o.y >= int(active_dst.y))
+    {
+        lvl[level + 1][o] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
     float4 best = float4(0.0, 0.0, 0.0, 0.0);
     float bd = 1e30;
     for (int j = 0; j < 4; ++j)
     {
         const int2 q = o * 2 + int2(j & 1, j >> 1);
-        if (q.x >= int(sw) || q.y >= int(sh))
+        if (q.x >= int(active_src.x) || q.y >= int(active_src.y))
             continue;
         const float4 v = lvl[level][q];
         if (v.w > 0.5 && v.z < bd)
@@ -215,12 +228,14 @@ void splat(float2 pos, uint key, float4 v)
     uint fw, fh, pw, ph;
     lvl[level].GetDimensions(fw, fh);
     lvl[level + 1].GetDimensions(pw, ph);
+    const uint2 active_fine = min(uint2(fw, fh), max((rsz + ((1u << level) - 1u)) >> level, uint2(1u, 1u)));
+    const uint2 active_parent = min(uint2(pw, ph), max((rsz + ((1u << (level + 1u)) - 1u)) >> (level + 1u), uint2(1u, 1u)));
     const int2 o = int2(id.xy);
-    if (o.x >= int(fw) || o.y >= int(fh))
+    if (o.x >= int(active_fine.x) || o.y >= int(active_fine.y))
         return;
     if (lvl[level][o].w > 0.5)
         return;
-    const float4 p = lvl[level + 1][min(o / 2, int2(pw, ph) - 1)];
+    const float4 p = lvl[level + 1][min(o / 2, int2(active_parent) - 1)];
     if (p.w > 0.5)
         lvl[level][o] = float4(p.xyz, 1.0);
 }

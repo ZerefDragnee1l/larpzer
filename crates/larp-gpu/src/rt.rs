@@ -597,7 +597,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    let l4 = &list.list7;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -2159,7 +2159,7 @@ struct Job {
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
-    scratch: Option<(u64, u64)>,
+    scratch: Option<(u64, u64, ID3D12Resource)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
@@ -2229,7 +2229,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64, ID3D12Resource)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2256,8 +2256,9 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     if !gpu.is_multiple_of(256) {
         return refuse(C_SCRATCH_UNALIGNED);
     }
+    let res = copy.buffer.clone();
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some((gpu, range))
+    Some((gpu, range, res))
 }
 
 /// The compacted-size asks of the 80-byte build description at `d`: its post-build
@@ -2399,10 +2400,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            gone(m, dest);
-            return;
-        };
+        let l4 = &l.list7;
         let (resource, gpu) = (block, dest);
         // Compacted immutable BLAS copies share the source's immutable `Arc<Range>`
         // positions directly instead of allocating and copying a duplicate range.
@@ -2438,7 +2436,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         if resource.as_raw() != from_resource.as_raw() {
             before.push(uav_barrier(Some(&resource)));
         }
-        if from_range.is_some() && range.is_some() {
+        if !shared_immutable && from_range.is_some() && range.is_some() {
             before.push(uav_barrier(Some(&ready.copies.pool)));
         }
         unsafe {
@@ -2466,7 +2464,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
         let mut after = vec![uav_barrier(Some(&resource))];
-        if from_range.is_some() && range.is_some() {
+        if !shared_immutable && from_range.is_some() && range.is_some() {
             after.push(uav_barrier(Some(&ready.copies.pool)));
         }
         unsafe { l4.ResourceBarrier(&after) };
@@ -3078,11 +3076,12 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let l4 = &l.list7;
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
     }
+    let mut pre_uav_done = false;
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -3100,6 +3099,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
         let mut at = 0u64;
+        // Title compute/skinning/vertex shaders on this list may have written vertex or index buffers.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier(None)]) };
+        pre_uav_done = true;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
@@ -3152,6 +3154,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    let mut instances_uav_done = false;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3185,6 +3188,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
+            if !instances_uav_done {
+                // Title compute shaders may have written the instance buffer, and earlier
+                // dispatches on this list may have read the positions pool (`ready.copies.pool`).
+                if !pre_uav_done {
+                    l.list.ResourceBarrier(&[uav_barrier(None)]);
+                    pre_uav_done = true;
+                } else {
+                    l.list.ResourceBarrier(&[uav_barrier(Some(&ready.copies.pool))]);
+                }
+                instances_uav_done = true;
+            }
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
@@ -3196,9 +3210,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 ready.counts.GetGPUVirtualAddress() + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier(Some(&ready.copies.pool))]);
             l.list.Dispatch(job.count.div_ceil(64).clamp(1, MOST_GROUPS), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3209,7 +3220,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     if !written.is_empty() {
         let mut barriers = Vec::with_capacity(written.len() + 2);
-        barriers.push(uav_barrier(Some(&ready.counts)));
+        #[cfg(feature = "diagnostics")]
+        if !tables.is_empty() {
+            barriers.push(uav_barrier(Some(&ready.counts)));
+        }
         if !tables.is_empty() {
             barriers.push(uav_barrier(Some(&ready.copies.pool)));
         }
@@ -3226,7 +3240,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
-    let mut scratch_at: Vec<(Result<u64, u64>, u64)> = Vec::new();
+    let mut scratch_at: Vec<(Result<(u64, ID3D12Resource), u64>, u64)> = Vec::new();
+    let mut title_scratches: Vec<ID3D12Resource> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -3311,15 +3326,21 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
-            match job.scratch {
+            match &job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
-                Some((_, range)) if need > range => {
+                Some((_, range, _)) if need > *range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push((Ok(at), need)),
+                Some((at, _, res)) => {
+                    scratch_at.push((Ok((*at, res.clone())), need));
+                    let raw = res.as_raw();
+                    if !title_scratches.iter().any(|r| r.as_raw() == raw) {
+                        title_scratches.push(res.clone());
+                    }
+                }
                 None => {
                     scratch_at.push((Err(scratch_len), need));
                     scratch_len += need.max(1).next_multiple_of(256);
@@ -3491,10 +3512,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // Bottom-level builds and position copies may read skinned vertex buffers
-    // written earlier on this list by arbitrary title shaders (global).
-    // Top-level-only builds only read already-transitioned instance buffers.
-    let needs_global_before = !writes.is_empty() || jobs.iter().any(|j| !j.top);
+    // Ensure prior title compute/shader writes or reused TLAS/scratch work complete before
+    // any build or copy, including TLAS-only builds, unless a pre-pass UAV(None) already ran.
+    let needs_global_before = !pre_uav_done;
     let mut before = Vec::with_capacity(2);
     if needs_global_before {
         before.push(uav_barrier(None));
@@ -3519,17 +3539,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
-        for ((desc, _, slot), &(at, need)) in descs.iter_mut().zip(&scratch_at) {
-            let cur_start = match at {
-                Ok(title) => title,
-                Err(offset) => base + offset,
+        for ((desc, _, slot), (at, need)) in descs.iter_mut().zip(&scratch_at) {
+            let (cur_start, res) = match at {
+                Ok((title, res)) => (*title, Some(res)),
+                Err(offset) => (base + *offset, scratch.as_ref()),
             };
-            let cur_end = cur_start.saturating_add(need.max(1));
+            let cur_end = cur_start.saturating_add((*need).max(1));
             if active_scratch
                 .iter()
                 .any(|&(s, e)| s == cur_start || (s < cur_end && cur_start < e))
             {
-                let res = if at.is_err() { scratch.as_ref() } else { None };
                 l4.ResourceBarrier(&[uav_barrier(res)]);
                 active_scratch.clear();
             }
@@ -3546,6 +3565,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         if let Some(s) = &scratch {
             after.push(uav_barrier(Some(s)));
         }
+        after.extend(title_scratches.iter().map(|s| uav_barrier(Some(s))));
         if !writes.is_empty() {
             after.push(uav_barrier(Some(&ready.copies.pool)));
         }
@@ -3839,19 +3859,6 @@ fn uav_barrier(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: borrowed pointer; barrier does not release it (same as host::transition).
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-            }),
-        },
-    }
-}
-
 // ---- our passes ----
 
 /// A compute pass of ours.
@@ -4038,7 +4045,10 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
-const INSTANCES: &str = r"
+macro_rules! instances_hlsl {
+    ($miss:literal) => {
+        concat!(
+            r"
 cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
@@ -4078,9 +4088,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
-            uint was;
-            misses.InterlockedAdd(0, 1u, was);
-        }
+",
+            $miss,
+            r"        }
     }
     outb.Store4(64u * i, d0);
     outb.Store4(64u * i + 16u, d1);
@@ -4088,7 +4098,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     outb.Store4(64u * i + 48u, d3);
     arrayb.Store(4u * i, copy);
 }
-";
+",
+        )
+    };
+}
+#[cfg(feature = "diagnostics")]
+const INSTANCES: &str = instances_hlsl!("            uint was;\n            misses.InterlockedAdd(0, 1u, was);\n");
+#[cfg(not(feature = "diagnostics"))]
+const INSTANCES: &str = instances_hlsl!("");
 
 /// A bottom level's copy of its triangles' positions ([`Range`]), one geometry a dispatch,
 /// from the inputs its build reads: vertices at `vbias` bytes into t0 (stride, count, the DXGI
@@ -4143,11 +4160,8 @@ uint index_of(uint k) {
     }
     return ib.Load(ibias + 4u * k);
 }
-float3 placed(float3 p) {
+float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
-    float4 r0 = asfloat(tf.Load4(tbias));
-    float4 r1 = asfloat(tf.Load4(tbias + 16u));
-    float4 r2 = asfloat(tf.Load4(tbias + 32u));
     return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
 }
 [numthreads(64, 1, 1)]
@@ -4157,11 +4171,19 @@ void main(uint3 id : SV_DispatchThreadID) {
         outb.Store(4u + 4u * geometry, first);
         if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
     }
+    float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
+    float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
+    float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
+    if (transform != 0u && id.x < triangles) {
+        r0 = asfloat(tf.Load4(tbias));
+        r1 = asfloat(tf.Load4(tbias + 16u));
+        r2 = asfloat(tf.Load4(tbias + 32u));
+    }
     uint area = 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)));
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)));
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)));
+        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
+        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
+        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
         uint at = area + 36u * (first + t);
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));

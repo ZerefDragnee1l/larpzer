@@ -1617,6 +1617,45 @@ bool site11_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
     return 4294967295u == b18;
 }
 
+// Compute quad UV derivatives unconditionally across all 4 lanes of a quad so divergent branches
+// and inactive lanes holding non-UV registers never corrupt SampleGrad gradients.
+void quad_uv_grad(bool is_active, uint u_bits, uint v_bits, out float2 uv_out, out float2 ddx, out float2 ddy)
+{
+    float2 raw_uv = float2(asfloat(u_bits), asfloat(v_bits));
+    bool2 finite_uv = isfinite(raw_uv);
+    bool lane_valid = is_active && finite_uv.x && finite_uv.y;
+    uint u_safe = lane_valid ? u_bits : 0u;
+    uint v_safe = lane_valid ? v_bits : 0u;
+    uint vflag = lane_valid ? 1u : 0u;
+
+    uint a0 = QuadReadLaneAt(vflag, 0u);
+    uint a1 = QuadReadLaneAt(vflag, 1u);
+    uint a2 = QuadReadLaneAt(vflag, 2u);
+    uint a3 = QuadReadLaneAt(vflag, 3u);
+
+    float u0 = asfloat(QuadReadLaneAt(u_safe, 0u));
+    float u1 = asfloat(QuadReadLaneAt(u_safe, 1u));
+    float u2 = asfloat(QuadReadLaneAt(u_safe, 2u));
+    float u3 = asfloat(QuadReadLaneAt(u_safe, 3u));
+    float v0 = asfloat(QuadReadLaneAt(v_safe, 0u));
+    float v1 = asfloat(QuadReadLaneAt(v_safe, 1u));
+    float v2 = asfloat(QuadReadLaneAt(v_safe, 2u));
+    float v3 = asfloat(QuadReadLaneAt(v_safe, 3u));
+
+    bool top_ok = (a0 != 0u) && (a1 != 0u);
+    bool bot_ok = (a2 != 0u) && (a3 != 0u);
+    bool left_ok = (a0 != 0u) && (a2 != 0u);
+    bool right_ok = (a1 != 0u) && (a3 != 0u);
+
+    precise float dux = top_ok ? (u1 - u0) : (bot_ok ? (u3 - u2) : 0.0f);
+    precise float dvx = top_ok ? (v1 - v0) : (bot_ok ? (v3 - v2) : 0.0f);
+    precise float duy = left_ok ? (u2 - u0) : (right_ok ? (u3 - u1) : 0.0f);
+    precise float dvy = left_ok ? (v2 - v0) : (right_ok ? (v3 - v1) : 0.0f);
+
+    uv_out = select(bool2(lane_valid, lane_valid), raw_uv, float2(0.0f, 0.0f));
+    ddx = float2(dux, dvx);
+    ddy = float2(duy, dvy);
+}
 void comp_main()
 {
     uint _88 = WaveReadLaneFirst(gl_LocalInvocationIndex);
@@ -1668,6 +1707,119 @@ void comp_main()
     uint _268 = _266.y;
     uint _269 = _266.z;
     uint _270 = _266.w;
+    // Hoist UV gradient inputs to quad-uniform control flow before bounds/depth branches.
+    bool _q_bounds_ok = !((0.0f > _252) || (1.0f <= _252) || (0.0f > _253) || (1.0f <= _253));
+    bool _q1_active = false;
+    uint _q1_u_bits = 0u;
+    uint _q1_v_bits = 0u;
+    bool _q2_active = false;
+    uint _q2_u_bits = 0u;
+    uint _q2_v_bits = 0u;
+    if (_q_bounds_ok)
+    {
+        uint _q_depth_tbl = min((((_104 + 192u) >> 5u) << 2u), 2147483584u);
+        uint _q_gbuf_tbl = min((((_161 + 800u) >> 5u) << 2u), 2147483584u);
+        uint _q_mv_tbl = min((((_104 + 256u) >> 5u) << 2u), 2147483584u);
+        uint _q_depth_slot = min(asuint(asfloat(table_lists.Load<uint>((_q_depth_tbl >> 2u) * 4 + 0))), NULL_SLOT);
+        uint _q_gbuf_slot = min(asuint(asfloat(table_lists.Load<uint>((_q_gbuf_tbl >> 2u) * 4 + 0))), NULL_SLOT);
+        uint _q_mv_slot = min(asuint(asfloat(table_lists.Load<uint>((_q_mv_tbl >> 2u) * 4 + 0))), NULL_SLOT);
+
+        uint _q_cb_raw = asuint(asfloat(table_lists.Load<uint>((_137 >> 2u) * 4 + 0)));
+        uint _q_cb_slot = min(_q_cb_raw, NULL_SLOT);
+        uint _q_cb_shift = asuint(asfloat(view_shifts.Load<uint>((min((min(_q_cb_raw, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+        uint _q_off8 = 8u + _q_cb_shift;
+        float _q_proj = asfloat(heap_ByteAddressBuffer(_q_cb_slot).Load<uint>((min(((_q_off8 < _q_cb_shift) ? 8u : _q_off8), 2147483584u) >> 2u) * 4 + 0));
+        uint _q_off12 = 12u + _q_cb_shift;
+        precise float _q_d_one = asfloat(heap_ByteAddressBuffer(_q_cb_slot).Load<uint>((min(((_q_off12 < _q_cb_shift) ? 12u : _q_off12), 2147483584u) >> 2u) * 4 + 0)) + 1.0f;
+
+        float _q_dc = heap_Texture2D_float4(_q_depth_slot).Load(int3(uint2(_245, _246), 0u)).x;
+        if (0.0f == _q_dc)
+        {
+            uint _q_x0 = 4294967294u & _245;
+            uint _q_x1 = 1u | _245;
+            uint _q_y0 = 4294967294u & _246;
+            uint _q_y1 = 1u | _246;
+            float _q_d0 = heap_Texture2D_float4(_q_depth_slot).Load(int3(uint2(_q_x1, _q_y0), 0u)).x;
+            float _q_d1 = heap_Texture2D_float4(_q_depth_slot).Load(int3(uint2(_q_x0, _q_y0), 0u)).x;
+            float _q_d2 = heap_Texture2D_float4(_q_depth_slot).Load(int3(uint2(_q_x0, _q_y1), 0u)).x;
+            float _q_d3 = heap_Texture2D_float4(_q_depth_slot).Load(int3(uint2(_q_x1, _q_y1), 0u)).x;
+            bool _q_c01 = _q_d0 > _q_d1;
+            uint _q_m01 = _q_c01 ? asuint(_q_d0) : asuint(_q_d1);
+            bool _q_c2 = _q_d2 > asfloat(_q_m01);
+            uint _q_m012 = _q_c2 ? asuint(_q_d2) : _q_m01;
+            bool _q_c3 = _q_d3 > asfloat(_q_m012);
+            uint _q_qidx = _q_c3 ? 3u : (_q_c2 ? 2u : uint(_q_c01));
+            float _q_dmax = asfloat(_q_c3 ? asuint(_q_d3) : _q_m012);
+            if (0.0f != _q_dmax)
+            {
+                uint _q_hx = (_q_qidx & 1u) | _q_x0;
+                uint _q_hy = (_q_qidx >> 1u) | _q_y0;
+                uint _q_hg = asuint(heap_Texture2D_float4(_q_gbuf_slot).Load(int3(uint2(_q_hx, _q_hy), 0u)).y);
+                precise float _q_hd_sub = _q_d_one - heap_Texture2D_float4(_q_depth_slot).Load(int3(uint2(_q_hx, _q_hy), 0u)).x;
+                precise float _q_hd_inv = 1.0f / _q_hd_sub;
+                precise float _q_hd_val = _q_proj * _q_hd_inv;
+                precise float _q_hd_neg = (-0.0f) - _q_hd_val;
+                float _q_hsigned = ((1u == (3u & _q_hg)) || ((2u == (7u & _q_hg)) || (1u == (1u & (_q_hg >> 6u))))) ? _q_hd_neg : _q_hd_val;
+                if (0.0f > _q_hsigned)
+                {
+                    precise float _q_hx_half = 0.5f + float(_q_hx);
+                    precise float _q_hy_half = 0.5f + float(_q_hy);
+                    precise float _q_hu_base = _211 * _q_hx_half;
+                    precise float _q_hv_base = _220 * _q_hy_half;
+                    float4 _q_hmv = heap_Texture2D_float4(_q_mv_slot).Load(int3(uint2(_q_hx, _q_hy), 0u));
+                    precise float _q_hmx = _q_hmv.x * _211;
+                    precise float _q_hu = _q_hmx + _q_hu_base;
+                    precise float _q_hmy = _q_hmv.y * _220;
+                    precise float _q_hv = _q_hmy + _q_hv_base;
+                    precise float _q_hu_ndc = (_q_hu * 2.0f) + (-1.0f);
+                    precise float _q_hv_ndc = (_q_hv * 2.0f) + (-1.0f);
+                    bool _q_hu_ok = abs(_q_hu_ndc) < 1.0f;
+                    bool _q_hv_ok = abs(_q_hv_ndc) < 1.0f;
+                    if (_q_hu_ok && _q_hv_ok)
+                    {
+                        _q1_active = true;
+                        _q1_u_bits = asuint(_q_hu);
+                        _q1_v_bits = asuint(_q_hv);
+                    }
+                }
+            }
+        }
+        else
+        {
+            uint _q_cg = asuint(heap_Texture2D_float4(_q_gbuf_slot).Load(int3(uint2(_245, _246), 0u)).y);
+            precise float _q_cd_sub = _q_d_one - _q_dc;
+            precise float _q_cd_inv = 1.0f / _q_cd_sub;
+            precise float _q_cd_val = _q_proj * _q_cd_inv;
+            precise float _q_cd_neg = (-0.0f) - _q_cd_val;
+            float _q_csigned = ((1u == (3u & _q_cg)) || ((2u == (7u & _q_cg)) || (1u == (1u & (_q_cg >> 6u))))) ? _q_cd_neg : _q_cd_val;
+            if (0.0f > _q_csigned)
+            {
+                float4 _q_cmv = heap_Texture2D_float4(_q_mv_slot).Load(int3(uint2(_245, _246), 0u));
+                precise float _q_cmx = _q_cmv.x * _211;
+                precise float _q_cu = _q_cmx + _252;
+                precise float _q_cmy = _q_cmv.y * _220;
+                precise float _q_cv = _q_cmy + _253;
+                precise float _q_cu_ndc = (_q_cu * 2.0f) + (-1.0f);
+                precise float _q_cv_ndc = (_q_cv * 2.0f) + (-1.0f);
+                bool _q_cu_ok = abs(_q_cu_ndc) < 1.0f;
+                bool _q_cv_ok = abs(_q_cv_ndc) < 1.0f;
+                if (_q_cu_ok && _q_cv_ok)
+                {
+                    _q2_active = true;
+                    _q2_u_bits = asuint(_q_cu);
+                    _q2_v_bits = asuint(_q_cv);
+                }
+            }
+        }
+    }
+    float2 _q1_uv;
+    float2 _q1_ddx;
+    float2 _q1_ddy;
+    quad_uv_grad(_q1_active, _q1_u_bits, _q1_v_bits, _q1_uv, _q1_ddx, _q1_ddy);
+    float2 _q2_uv;
+    float2 _q2_ddx;
+    float2 _q2_ddy;
+    quad_uv_grad(_q2_active, _q2_u_bits, _q2_v_bits, _q2_uv, _q2_ddx, _q2_ddy);
     if (!((0.0f > _252) || ((1.0f <= _252) || ((0.0f > _253) || (1.0f <= _253)))))
     {
         uint _275 = min((((_104 + 192u) >> 5u) << 2u), 2147483584u);
@@ -1812,13 +1964,6 @@ void comp_main()
                         uint _612 = 20u + _563;
                         uint _621 = 24u + _563;
                         uint _630 = 28u + _563;
-                        uint _641 = WaveGetLaneIndex() & 4294967292u;
-                        float _651 = asfloat(QuadReadLaneAt(_531, 0u));
-                        float _652 = asfloat(QuadReadLaneAt(_534, 0u));
-                        precise float _657 = asfloat(QuadReadLaneAt(_531, 1u)) - _651;
-                        precise float _658 = asfloat(QuadReadLaneAt(_531, 2u)) - _651;
-                        precise float _659 = asfloat(QuadReadLaneAt(_534, 1u)) - _652;
-                        precise float _660 = asfloat(QuadReadLaneAt(_534, 2u)) - _652;
                         uint _669 = 32u + _563;
                         uint _678 = 36u + _563;
                         uint _687 = 40u + _563;
@@ -1862,7 +2007,7 @@ void comp_main()
                         precise float _836 = _720.z + _829;
                         precise float _837 = asfloat(heap_ByteAddressBuffer(_554).Load<uint>((min(((_621 < _563) ? 24u : _621), 2147483584u) >> 2u) * 4 + 0)) + _819;
                         precise float _838 = _752.z + _831;
-                        float _839 = abs(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_104 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).SampleGrad(_61, float2(_530, _533), float2(_657, _659), float2(_658, _660)).x);
+                        float _839 = abs(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_104 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).SampleGrad(_61, _q1_uv, _q1_ddx, _q1_ddy).x);
                         precise float _840 = _839 * _835;
                         precise float _841 = _839 * _836;
                         precise float _842 = _839 * _838;
@@ -3925,7 +4070,7 @@ void comp_main()
                             uint rq_count = 0u;
                             if ((rq_tmin < rq_tmax) && !isnan(_3578) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                 while (rq.Proceed())
@@ -4189,7 +4334,7 @@ void comp_main()
                                             uint rq_count = 0u;
                                             if ((rq_tmin < rq_tmax) && !isnan(_3578) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
-                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                 while (rq.Proceed())
@@ -7257,7 +7402,7 @@ void comp_main()
                                     uint rq_count = 0u;
                                     if ((rq_tmin < rq_tmax) && !isnan(_18300) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                         rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                         while (rq.Proceed())
@@ -7489,7 +7634,7 @@ void comp_main()
                                                     uint rq_count = 0u;
                                                     if ((rq_tmin < rq_tmax) && !isnan(_18300) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                     {
-                                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+                                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                         rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                         while (rq.Proceed())
@@ -9416,13 +9561,6 @@ void comp_main()
                         uint _32282 = 20u + _32236;
                         uint _32290 = 24u + _32236;
                         uint _32298 = 28u + _32236;
-                        uint _32308 = WaveGetLaneIndex() & 4294967292u;
-                        float _32317 = asfloat(QuadReadLaneAt(_32207, 0u));
-                        float _32318 = asfloat(QuadReadLaneAt(_32210, 0u));
-                        precise float _32323 = asfloat(QuadReadLaneAt(_32207, 1u)) - _32317;
-                        precise float _32324 = asfloat(QuadReadLaneAt(_32207, 2u)) - _32317;
-                        precise float _32325 = asfloat(QuadReadLaneAt(_32210, 1u)) - _32318;
-                        precise float _32326 = asfloat(QuadReadLaneAt(_32210, 2u)) - _32318;
                         uint _32333 = 32u + _32236;
                         uint _32341 = 36u + _32236;
                         uint _32349 = 40u + _32236;
@@ -9466,7 +9604,7 @@ void comp_main()
                         precise float _32492 = _32380.z + _32485;
                         precise float _32493 = asfloat(heap_ByteAddressBuffer(_32227).Load<uint>((min(((_32290 < _32236) ? 24u : _32290), 2147483584u) >> 2u) * 4 + 0)) + _32475;
                         precise float _32494 = _32412.z + _32487;
-                        float _32495 = abs(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_104 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).SampleGrad(_61, float2(_32206, _32209), float2(_32323, _32325), float2(_32324, _32326)).x);
+                        float _32495 = abs(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_104 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).SampleGrad(_61, _q2_uv, _q2_ddx, _q2_ddy).x);
                         precise float _32496 = _32495 * _32491;
                         precise float _32497 = _32495 * _32492;
                         precise float _32498 = _32495 * _32494;
@@ -11455,7 +11593,7 @@ void comp_main()
                             uint rq_count = 0u;
                             if ((rq_tmin < rq_tmax) && !isnan(_35044) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                 while (rq.Proceed())
@@ -11687,7 +11825,7 @@ void comp_main()
                                             uint rq_count = 0u;
                                             if ((rq_tmin < rq_tmax) && !isnan(_35044) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
-                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                 while (rq.Proceed())
@@ -14633,7 +14771,7 @@ void comp_main()
                                     uint rq_count = 0u;
                                     if ((rq_tmin < rq_tmax) && !isnan(_49651) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                         rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                         while (rq.Proceed())
@@ -14844,7 +14982,7 @@ void comp_main()
                                                     uint rq_count = 0u;
                                                     if ((rq_tmin < rq_tmax) && !isnan(_49651) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                     {
-                                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+                                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                         rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                         while (rq.Proceed())

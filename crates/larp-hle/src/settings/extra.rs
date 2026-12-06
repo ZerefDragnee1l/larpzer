@@ -59,6 +59,12 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "ds_triggers", store: Store::Menu, values: OFF_ON, first: Some("LARP_DS_TRIGGERS") },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+    Start {
+        key: "fg_backend",
+        store: Store::Menu,
+        values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
+        first: Some("LARP_FG_BACKEND"),
+    },
     Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
@@ -184,8 +190,25 @@ pub fn set_by_menu(var: &'static str) {
     SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
 }
 
+/// Whether changing start option `i` leaves a change waiting for restart.
+pub(super) fn pending(s: &State, i: usize) -> bool {
+    let o = &STARTS[i];
+    if fixed(i) || matches!(o.key, "display_mode" | "graphics_preset") {
+        return false;
+    }
+    s.menu
+        .start_initial
+        .as_ref()
+        .and_then(|init| init.get(i).copied())
+        .is_some_and(|start| start != current(s, i))
+}
+
 /// A start option set to its value `to` and kept.
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
+    if s.menu.start_initial.is_none() {
+        let init = (0..STARTS.len()).map(|idx| current(s, idx)).collect();
+        s.menu.start_initial = Some(init);
+    }
     let o = &STARTS[i];
     let value = o.values[to].0;
     match o.store {

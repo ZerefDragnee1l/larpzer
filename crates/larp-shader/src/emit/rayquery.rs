@@ -35,6 +35,12 @@ use crate::native::RootType;
 /// Maximum `rayQuery_Proceed` iterations per query without a candidate body.
 const RAY_PROCEED_LIMIT: i32 = 4096;
 
+/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
+/// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
+/// setting this static flag lets the GPU driver/RT cores take the hardware
+/// triangle-only traversal fast path.
+const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+
 /// What [`Lower::ray_query`] gives.
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
@@ -130,7 +136,7 @@ impl<'a> Lower<'a> {
             self.s.m.new_block(),
         );
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let flags = self.s.m.i32(site.flags);
+        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
         let mut args = vec![rq, handle, flags, mask];
@@ -259,7 +265,7 @@ impl<'a> Lower<'a> {
         let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
-        let flags = self.s.m.i32(site.flags);
+        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
         let traced = match guard {
@@ -457,17 +463,15 @@ impl<'a> Lower<'a> {
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
         let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
         let fields = self.query_fields(d, rq, true);
-        // (for the samples: the geometry index itself)
-        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
-        let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
+        let mut values = vec![(hit, fls), (t, no_t), (front, fls)];
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
         values.extend(fields.iter().map(|&v| (v, zero)));
         let out = self.end_guarded(gate, &values);
         let j = self.cur;
-        let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
-        let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
-        let fields: Vec<V> = out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
+        let (hit, t, front) = (out[0], self.as_int(out[1]), out[2]);
+        let bary: Vec<V> = out[3..3 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
+        let fields: Vec<V> = out[3 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
         let kind = self.hit_kind(j, front);
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in site.outputs {
@@ -507,7 +511,8 @@ impl<'a> Lower<'a> {
             if s.site < SAMPLE_SITES {
                 let front = self.s.m.cast(after, Cast::ZExt, front, i32t);
                 let [index, id, primitive] = [fields[2], fields[0], fields[4]];
-                let geometry = self.s.m.select(after, hit, geometry, zero);
+                let eight = self.s.m.i32(8);
+                let geometry = self.s.m.bin(after, Bin::LShr, fields[3], eight);
                 let none = self.s.m.i32(0);
                 let record: Vec<V> =
                     ray.iter().copied().chain([t, index, id, geometry, primitive, front, none, none]).collect();

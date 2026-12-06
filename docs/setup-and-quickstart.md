@@ -26,14 +26,15 @@ Larp\
 ├── controls.ini          (optional — see docs/controls.example.ini)
 ├── game-dir.txt          (created by configure.cmd)
 ├── mods\                 (optional — drop .dll / .asi trainers here)
-├── mfg\                  (optional — drop MFGUnlocker winmm.dll here; it also needs bin\streamline\)
+├── mfg\                  (optional — external MFG Unlocker winmm.dll for RTX 30/20; needs bin\streamline\)
 └── bin\
     ├── larp.exe          <-- replace this with the Enhanced release binary
     ├── launch.ps1
     ├── SDL3.dll
-    ├── dlss\
+    ├── dlss\             (DLSS; can also hold the Streamline DLLs)
     ├── fsr\
-    ├── streamline\       (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFGUnlocker)
+    ├── streamline\       (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed for LARP_FG_BACKEND=streamline or external MFGUnlocker)
+    ├── mfg\              (optional — external MFG Unlocker winmm.dll / MFGUnlocker.dll, alternative to Larp\mfg\)
     └── shader-replace\
 ```
 
@@ -144,3 +145,29 @@ Larp does not require an external launcher, but if you want to build and launch 
    }
    ```
 4. Note that when launching outside `Larp\bin\`, you must also point `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH` to the folders from the Larp runtime package.
+
+---
+
+## 6. MFG Unlocker and Streamline DLSS Frame Generation
+
+Larp supports both a **built-in native MFG unlocker** (for RTX 40 Ada and RTX 50 Blackwell) and the external **MFG Unlocker** proxy DLL (for RTX 30/20-series cards or explicit overrides).
+
+Enable it in `Larp\bin\launch.ps1` (or in your shell before `larp.exe run`), or toggle **MFG Unlocker** in the `F10` menu (applies on restart):
+
+```powershell
+$env:LARP_MFG_UNLOCKER = '1'
+```
+
+- **RTX 40 (Ada) & RTX 50 (Blackwell):** No external `winmm.dll` is required. Blackwell supports up to `6x` natively when paired with DLSS-G 310.7+ (or up to `4x` on 310.1–310.6); Ada patches the loaded `nvngx_dlssg.dll` (or NVIDIA OTA `.bin` model) gate in memory to unlock up to `4x` (310.1–310.6) or `6x` (310.7+).
+- **External `winmm.dll` / `MFGUnlocker.dll` (RTX 30/20 or `LARP_MFG_UNLOCKER_DLL`):** When `LARP_MFG_UNLOCKER=1` (or `LARP_MFG_UNLOCKER_DLL`) is set and an external unlocker DLL is found, larp loads the first existing file before D3D12 or Streamline starts:
+  1. `LARP_MFG_UNLOCKER_DLL` (if set; alone enables loading without `LARP_MFG_UNLOCKER=1`)
+  2. `<exe dir>\mfg\winmm.dll` or `MFGUnlocker.dll` (e.g., `Larp\bin\mfg\winmm.dll`)
+  3. `<exe dir>\..\mfg\winmm.dll` or `MFGUnlocker.dll` (e.g., `Larp\mfg\winmm.dll`)
+  4. `%LOCALAPPDATA%\larp\mfg\winmm.dll` or `MFGUnlocker.dll`
+  5. `%LOCALAPPDATA%\darner\mfg\winmm.dll` or `MFGUnlocker.dll`
+  6. `<exe dir>\winmm.dll` (fallback when a proxy `winmm.dll` sits beside `larp.exe`)
+
+  External MFG Unlocker hooks NVIDIA Streamline (`LARP_FG_BACKEND=streamline`), not the default `ngx` backend (`0xBAD00001`). With `LARP_FG_BACKEND` unset and both the external DLL and Streamline runtime present, larp selects Streamline automatically; if Streamline files are missing while `LARP_FG_BACKEND` is unset, larp skips loading the external DLL and warns in the log.
+
+- **Streamline DLLs (NVIDIA-signed):** Place `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, and `sl.pcl.dll` in `LARP_STREAMLINE_DIR`, `<exe dir>\streamline\`, `<exe dir>\dlss\`, or `LARP_DLSS_PATH` (`nvngx_dlssg.dll` can reside in the same folder or in `bin\dlss\` / `LARP_DLSS_PATH`). `LARP_STREAMLINE_VERIFY=0` skips the Authenticode check on `sl.interposer.dll`.
+- **In game (`F10`):** Under **Frames**, set **Frame generator** to `default` or `DLSS`, choose your multiplier (`2x`–`6x`), and optionally switch **Frame generation pacing** (`LARP_FG_BACKEND`, also accepts `sl`) between `larp (own pacing)` and `Streamline`. With an external unlocker DLL, you can also adjust its multiplier via Backspace.

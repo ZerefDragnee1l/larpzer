@@ -233,7 +233,8 @@ fn written_layout(layout: u32) -> bool {
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
-    let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+    let sync = if sync & SYNC_ALL != 0 { SYNC_ALL } else { sync };
+    let with_copy = |sync: u32| if sync == SYNC_ALL || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_COMPUTE_COMMON => (LAYOUT_DIRECT_COMMON, access, sync),
@@ -338,6 +339,29 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
     (there, back)
+}
+
+/// Returns the legacy `D3D12_RESOURCE_STATES` bits matching `texture`'s rest
+/// layout when every subresource shares one known layout.
+pub(crate) fn uniform_d3d12_state(texture: &crate::resource::HostTexture) -> Option<u32> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let layouts = texture.layouts();
+    let first = layouts.first()?.1;
+    if !layouts.iter().all(|(_, l)| *l == first) {
+        return None;
+    }
+    Some(match first {
+        LAYOUT_COMMON | LAYOUT_DISPLAYED => D3D12_RESOURCE_STATE_COMMON.0 as u32,
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32,
+        LAYOUT_RENDER_TARGET => D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+        LAYOUT_UNORDERED_ACCESS => D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+        LAYOUT_SHADER_RESOURCE => {
+            (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as u32
+        }
+        LAYOUT_COPY_SOURCE => D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+        LAYOUT_COPY_DEST => D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+        _ => return None,
+    })
 }
 
 /// The two barriers that take the subresources `sub` of `texture` from
@@ -793,6 +817,7 @@ impl Read {
                 self.any_access += 1;
             }
         }
+        self.dedup_kept();
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
@@ -848,7 +873,36 @@ impl Read {
 
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
-        self.kept.push(g);
+        if self.kept.first() == Some(&FULL) {
+            return;
+        }
+        if g == FULL {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        if !self.kept.contains(&g) {
+            self.kept.push(g);
+        }
+    }
+
+    fn dedup_kept(&mut self) {
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            self.orders_indirect = true;
+            return;
+        }
+        let mut unique = Vec::with_capacity(self.kept.len());
+        let mut orders_indirect = false;
+        for &g in &self.kept {
+            if !unique.contains(&g) {
+                orders_indirect |= g.orders_indirect();
+                unique.push(g);
+            }
+        }
+        self.kept = unique;
+        self.orders_indirect = orders_indirect;
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
@@ -1794,5 +1848,58 @@ mod tests {
         assert_eq!(r.kept[0].sync, [SYNC_ALL, SYNC_ALL]);
         assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert!(r.kept[0].global_takes());
+    }
+
+    #[test]
+    fn side_normalizes_sync_all_combined_with_other_bits() {
+        assert_eq!(
+            side(LAYOUT_RENDER_TARGET, ACCESS_COMMON, SYNC_ALL | SYNC_COMPUTE_SHADING, false),
+            (LAYOUT_RENDER_TARGET, ACCESS_COMMON, SYNC_ALL)
+        );
+        assert_eq!(
+            side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL | SYNC_ALL_SHADING, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_ALL)
+        );
+        assert_eq!(
+            side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_ALL | SYNC_COMPUTE_SHADING, true),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL)
+        );
+    }
+
+    #[test]
+    fn read_deduplicates_kept_and_collapses_full() {
+        let mut r = Read::default();
+        let a = Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        let b = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE] };
+        r.take(a);
+        r.take(a);
+        r.take(b);
+        r.take(a);
+        assert_eq!(r.kept, vec![a, b]);
+
+        // Two distinct entries that collapse to the same barrier after host_access() deduplicate.
+        let mut r2 = Read::default();
+        r2.take(Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON] });
+        r2.take(Global { sync: [SYNC_ALL, SYNC_COPY], access: [0x8, ACCESS_COMMON] });
+        assert_eq!(r2.kept.len(), 2);
+        r2.host_access();
+        assert_eq!(
+            r2.kept,
+            vec![Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }]
+        );
+
+        // Any FULL barrier collapses the whole kept slice to [FULL].
+        r.take(FULL);
+        r.take(b);
+        assert_eq!(r.kept, vec![FULL]);
+        assert!(r.orders_indirect);
+
+        // Collapses to [FULL] even when FULL is produced during host_access().
+        let mut r3 = Read::default();
+        r3.take(a);
+        r3.take(Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON] });
+        r3.host_access();
+        assert_eq!(r3.kept, vec![FULL]);
+        assert!(r3.orders_indirect);
     }
 }

@@ -236,8 +236,9 @@ fn main() -> Result<()> {
             if execute {
                 // Before anything that can pull a mod in (see `host_name::apply`).
                 let host = host_name::apply();
-                advisor::check();
                 mods::load_all(host);
+                advisor::check();
+                run::query_shader_heap();
             }
             run::run(
                 &exe,

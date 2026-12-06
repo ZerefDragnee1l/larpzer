@@ -255,6 +255,8 @@ pub(crate) struct Staged {
     /// The slot's index in its heap.
     index: u32,
     resource: Option<ID3D12Resource>,
+    /// True once [`ReadyBatch`] already returned `slot` and retired `resource`.
+    freed: bool,
     /// Diagnostics: what its making noted (`crate::nullviews::last`), for
     /// the stages that read it.
     #[cfg(feature = "diagnostics")]
@@ -267,7 +269,9 @@ unsafe impl Sync for Staged {}
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if let Some(heap) = heap() {
+        if !self.freed
+            && let Some(heap) = heap()
+        {
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         // A running submission may still read it.
@@ -377,7 +381,7 @@ impl Drop for FrameSet {
                 heap.owner[slot as usize].store(0, Release);
             }
         }
-        retire(Ended::Set(inner));
+        retire(Ended::Set(SetGuard(Some(inner))));
     }
 }
 
@@ -417,6 +421,18 @@ struct Order {
 
 static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
 
+/// Current monotonic command-list serial (`Order::serial`).
+pub(super) fn order_serial() -> u64 {
+    ORDER.lock().unwrap_or_else(|e| e.into_inner()).serial
+}
+
+/// Whether every command list that was live at or before `stamp` has finished
+/// and been reset (`Order::live`'s oldest serial > `stamp`).
+pub(super) fn order_passed(stamp: u64) -> bool {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    order.live.first().copied().unwrap_or(u64::MAX) > stamp
+}
+
 impl Order {
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
@@ -439,15 +455,18 @@ impl Order {
 /// resources let go then.
 enum Ended {
     Kept(#[allow(dead_code)] Arc<Kept>),
-    Set(SetInner),
+    Set(SetGuard),
 }
+
+struct SetGuard(Option<SetInner>);
+
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
 
-impl Drop for Ended {
+impl Drop for SetGuard {
     fn drop(&mut self) {
-        let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed, .. } = std::mem::take(inner);
+        let Some(inner) = self.0.take() else { return };
+        let SetInner { slots, resources, framed, .. } = inner;
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -460,8 +479,8 @@ impl Drop for Ended {
         }
         drop(framed);
         // A running submission may still read them.
-        for resource in resources {
-            crate::host::retire_release(0, resource);
+        if !resources.is_empty() {
+            crate::host::retire_release(0, resources);
         }
     }
 }
@@ -508,14 +527,77 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
     let_go(ready);
 }
 
+/// Batches slot returns and COM retirements across a slice of [`Ended`] items
+/// so neither `heap.free` nor `RETIRED_RELEASE` is locked in a per-item loop.
+struct ReadyBatch(Vec<Ended>);
+
+impl Drop for ReadyBatch {
+    fn drop(&mut self) {
+        let ready = std::mem::take(&mut self.0);
+        if ready.is_empty() {
+            return;
+        }
+        let heap = heap();
+        let mut freed_slots = Vec::new();
+        let mut resources = Vec::new();
+        let mut leftovers = Vec::new();
+        for ended in ready {
+            match ended {
+                Ended::Kept(kept) => match Arc::try_unwrap(kept) {
+                    Ok(mut kept) => {
+                        kept.staged.freed = true;
+                        freed_slots.push(kept.staged.slot);
+                        if let Some(resource) = kept.staged.resource.take() {
+                            resources.push(resource);
+                        }
+                        drop(kept);
+                    }
+                    Err(kept) => leftovers.push(kept),
+                },
+                Ended::Set(mut guard) => {
+                    if let Some(inner) = guard.0.take() {
+                        let SetInner { slots, resources: set_resources, framed, .. } = inner;
+                        SETS[2].fetch_add(1, Relaxed);
+                        SETS[3].fetch_add(slots.len() as u64, Relaxed);
+                        if let Some(heap) = heap
+                            && !slots.is_empty()
+                        {
+                            for &s in &slots {
+                                heap.framed[s as usize].store(std::ptr::null_mut(), Relaxed);
+                            }
+                            freed_slots.extend(slots);
+                        }
+                        drop(framed);
+                        resources.extend(set_resources);
+                    }
+                }
+            }
+        }
+        if let Some(heap) = heap
+            && !freed_slots.is_empty()
+        {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(freed_slots);
+        }
+        if !resources.is_empty() {
+            crate::host::retire_release(0, resources);
+        }
+        drop(leftovers);
+    }
+}
+
 /// Lets go the ended views and sets no live list can find any more: a
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
 fn let_go(ready: Vec<Ended>) {
-    if ready.len() >= REAPED_FROM {
-        crate::host::reap_now(0, ready);
+    if ready.is_empty() {
+        return;
+    }
+    let len = ready.len();
+    let batch = ReadyBatch(ready);
+    if len >= REAPED_FROM {
+        crate::host::reap_now(0, batch);
     } else {
-        drop(ready);
+        drop(batch);
     }
 }
 
@@ -1745,22 +1827,22 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         crate::nullviews::path(crate::nullviews::PATH_LIST);
     }
     // With the bytes its raw view begins early by, for the slot's entry in
-    // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
-        Some((resource, shift)) => {
+    // the heap's table of shifts, and any buffer shadow already resolved.
+    let (resource, made_copy) = match super::host::make_staged(&view, at) {
+        Some((resource, shift, made_copy)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
             }
-            resource
+            (resource, made_copy)
         }
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
             super::host::null_for(&view, at);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
-            None
+            (None, None)
         }
         None => {
             with_mine(|m| m.slots.push(slot));
@@ -1770,7 +1852,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     };
     let range = range(&view);
     let placed = matches!(view, View::Placed(..));
-    let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
+    let buffer = range.is_some() && !matches!(&view, View::Placed(_, resource, _) if resource[0] != BUFFER);
     if null {
         count(N::Nulls);
     } else {
@@ -1786,7 +1868,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         count(N::PlacedClass + class);
     }
     // The bind path's finds (`drawstat::FINDS`): a buffer view's making
-    // finds its copy, and resolving it below again.
+    // finds its copy, reused below instead of a second lookup.
     #[cfg(feature = "diagnostics")]
     if buffer {
         use super::host::drawstat;
@@ -1798,7 +1880,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // for a view that begins past its buffer's end, found by its own
     // range).
     let resolved = match range {
-        Some((start, end)) if buffer => super::host::buffer_copy_by(&view)
+        Some((start, end)) if buffer => super::host::buffer_copy_from_made(&view, made_copy)
             .filter(|(_, (at, len))| *at >= start && at.saturating_add((*len).max(1)) <= end)
             .map(|((copy, at, len), _)| (copy.shared(), at, len)),
         _ => None,
@@ -1817,6 +1899,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         slot,
         index: heap.base + slot,
         resource,
+        freed: false,
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
@@ -2013,7 +2096,7 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        let Some((resource, shift, made_copy)) = super::host::make_staged(&view, cpu(heap, slot)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
@@ -2028,8 +2111,8 @@ impl Mine {
             use super::host::drawstat;
             drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
         }
-        // As for a kept view ([`make_kept`]).
-        let resolved = super::host::buffer_copy_by(&view)
+        // As for a kept view ([`make_kept`]), reusing the shadow found above.
+        let resolved = super::host::buffer_copy_from_made(&view, made_copy)
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
             .map(|((copy, at, len), _)| (copy.shared(), at, len));
         let framed = Framed {
@@ -2129,7 +2212,7 @@ fn refused_kind(view: &View) -> usize {
 /// of a texture.
 fn range(view: &View) -> Option<(u64, u64)> {
     match view {
-        View::Placed(false, resource, desc) if resource[0] != BUFFER => {
+        View::Placed(_, resource, desc) if resource[0] != BUFFER => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             Some((address, address.saturating_add(1)))
         }
@@ -2158,7 +2241,9 @@ pub(crate) fn sweep() {
         return;
     }
     let now = frame + 1;
+    let mut all_gone: Vec<Ended> = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
+        let mut unrange: Vec<u32> = Vec::new();
         for (p, page) in table.0.iter().enumerate() {
             let Some(page) = page.get() else { continue };
             for (n, e) in page.iter().enumerate() {
@@ -2183,12 +2268,23 @@ pub(crate) fn sweep() {
                 // ends.
                 e.view.store(std::ptr::null_mut(), Release);
                 if let Some(kept) = held.take() {
+                    if kept.range.is_some() {
+                        unrange.push((p * PAGE + n) as u32);
+                    }
                     count(let_go);
-                    retire(Ended::Kept(kept));
+                    all_gone.push(Ended::Kept(kept));
                 }
-                // Under the entry's lock: a making of it inserts its range so.
-                if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    ranged.remove((p * PAGE + n) as u32);
+            }
+        }
+        // Only remove from `ranged` entries whose `e.view` is still null:
+        // a concurrent `take_kept`/`take_entry` holds `ranged` across both
+        // `ranged.insert` and `put_kept` (`e.view.store`).
+        if !unrange.is_empty()
+            && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            for idx in unrange {
+                if table.made(idx).is_some_and(|e| e.view.load(Acquire).is_null()) {
+                    ranged.remove(idx);
                 }
             }
         }
@@ -2211,9 +2307,11 @@ pub(crate) fn sweep() {
             }
             count_n(N::LetGoPlaced, gone.len() as u64);
         }
-        // Out of their map and its index, they end.
-        retire_all(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
+        all_gone.extend(gone.into_iter().map(Ended::Kept));
+    }
+    if !all_gone.is_empty() {
+        retire_all(all_gone);
     }
     // Threads that make views of per-frame memory no more: their sets end.
     let mines: Vec<Arc<Mutex<Mine>>> = {

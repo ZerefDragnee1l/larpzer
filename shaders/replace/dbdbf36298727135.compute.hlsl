@@ -95,6 +95,46 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+// Compute quad UV derivatives unconditionally across all 4 lanes of a quad so divergent branches
+// and inactive lanes holding non-UV registers never corrupt SampleGrad gradients.
+void quad_uv_grad(bool is_active, uint u_bits, uint v_bits, out float2 uv_out, out float2 ddx, out float2 ddy)
+{
+    float2 raw_uv = float2(asfloat(u_bits), asfloat(v_bits));
+    bool2 finite_uv = isfinite(raw_uv);
+    bool lane_valid = is_active && finite_uv.x && finite_uv.y;
+    uint u_safe = lane_valid ? u_bits : 0u;
+    uint v_safe = lane_valid ? v_bits : 0u;
+    uint vflag = lane_valid ? 1u : 0u;
+
+    uint a0 = QuadReadLaneAt(vflag, 0u);
+    uint a1 = QuadReadLaneAt(vflag, 1u);
+    uint a2 = QuadReadLaneAt(vflag, 2u);
+    uint a3 = QuadReadLaneAt(vflag, 3u);
+
+    float u0 = asfloat(QuadReadLaneAt(u_safe, 0u));
+    float u1 = asfloat(QuadReadLaneAt(u_safe, 1u));
+    float u2 = asfloat(QuadReadLaneAt(u_safe, 2u));
+    float u3 = asfloat(QuadReadLaneAt(u_safe, 3u));
+    float v0 = asfloat(QuadReadLaneAt(v_safe, 0u));
+    float v1 = asfloat(QuadReadLaneAt(v_safe, 1u));
+    float v2 = asfloat(QuadReadLaneAt(v_safe, 2u));
+    float v3 = asfloat(QuadReadLaneAt(v_safe, 3u));
+
+    bool top_ok = (a0 != 0u) && (a1 != 0u);
+    bool bot_ok = (a2 != 0u) && (a3 != 0u);
+    bool left_ok = (a0 != 0u) && (a2 != 0u);
+    bool right_ok = (a1 != 0u) && (a3 != 0u);
+
+    precise float dux = top_ok ? (u1 - u0) : (bot_ok ? (u3 - u2) : 0.0f);
+    precise float dvx = top_ok ? (v1 - v0) : (bot_ok ? (v3 - v2) : 0.0f);
+    precise float duy = left_ok ? (u2 - u0) : (right_ok ? (u3 - u1) : 0.0f);
+    precise float dvy = left_ok ? (v2 - v0) : (right_ok ? (v3 - v1) : 0.0f);
+
+    uv_out = select(bool2(lane_valid, lane_valid), raw_uv, float2(0.0f, 0.0f));
+    ddx = float2(dux, dvx);
+    ddy = float2(duy, dvy);
+}
+
 void comp_main()
 {
     uint4 _90 = asuint(_69_m0[1u]);
@@ -163,7 +203,11 @@ void comp_main()
         uint _374 = WaveReadLaneFirst(uint(_219.y));
         bool _377 = (1u & (_366 >> 1u)) == 1u;
         uint _378 = _377 ? 0u : _374;
-        heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_185 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_360, _361)] = 0.0f.xxxx;
+        if (WaveIsFirstLane())
+        {
+            heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_185 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_360, _361)] = 0.0f.xxxx;
+        }
+        DeviceMemoryBarrier();
         uint _395 = min((((_110 + 4384u) >> 5u) << 2u), 2147483584u);
         uint _407 = 63u & _230;
         uint _409 = _371 << 1u;
@@ -4275,11 +4319,14 @@ void comp_main()
             uint _17660 = _17649 + 4u;
             uint _17661 = _17660 + _17639;
             uint _17669 = asuint(asfloat(heap_ByteAddressBuffer(_17630).Load<uint>((min(((_17661 < _17639) ? _17660 : _17661), 2147483584u) >> 2u) * 4 + 0)));
-            heap_RWTexture2D_float4(_17645)[uint2(_360, _361)] = asfloat(_17624 ? 2u : 0u).x;
             uint _17677 = _17650 + _17639;
             uint _17687 = (_17669 >> 21u) & 1u;
             bool _17688 = _17687 != 0u;
-            heap_RWTexture2D_float4(_17645)[uint2(_360, _361)] = asfloat(WaveReadLaneFirst(asuint(heap_RWTexture2D_float4(_17645)[uint2(_360, _361)].xxxx.x)) | (_366 & 16u)).x;
+            if (WaveIsFirstLane())
+            {
+                heap_RWTexture2D_float4(_17645)[uint2(_360, _361)] = asfloat((_17624 ? 2u : 0u) | (_366 & 16u)).x;
+            }
+            DeviceMemoryBarrier();
             bool _17699 = !_17688;
             uint _30633;
             uint _30634;
@@ -7593,6 +7640,39 @@ void comp_main()
                     precise float _30974 = (-0.0f) - _30942;
                     float _30975 = ((1u == (3u & _30792)) || ((2u == (7u & _30792)) || (1u == (1u & (_30792 >> 6u))))) ? _30974 : _30942;
                     uint _30976 = uint(_30967);
+                    float _30985_h = frac(_30961);
+                    float _30987_h = (_30985_h >= 1.0f) ? 0.999999940395355224609375f : _30985_h;
+                    float _30989_h = frac(_30967);
+                    float _30991_h = (_30989_h >= 1.0f) ? 0.999999940395355224609375f : _30989_h;
+                    precise float _30992_h = 1.0f - _30987_h;
+                    precise float _31034_h = 1.0f - _30991_h;
+                    float _31035_h = mad(_30992_h, _30991_h, _31034_h);
+                    float _31036_h = mad(_30991_h, _30987_h, _31035_h);
+                    bool _31039_h = (0.0f < _31036_h) || (0.0f > _31036_h);
+                    precise float _31040_h = _31034_h * _30992_h;
+                    uint _31046_h = _31039_h ? asuint(((_31034_h == 0.0f) || (_30992_h == 0.0f)) ? 0.0f : _31040_h) : asuint(_30992_h);
+                    precise float _31047_h = _31036_h * _30966;
+                    uint _31054_h = _31039_h ? 0u : 4294967295u;
+                    float _31055_h = asfloat(_31039_h ? asuint(((_31036_h == 0.0f) || (_30966 == 0.0f)) ? 0.0f : _31047_h) : _30636);
+                    bool _31057_h = _31055_h > asfloat(_31046_h);
+                    bool _31059_h = _31039_h && _31057_h;
+                    uint _31068_h = _31059_h ? ((_31039_h && (_31057_h && (_31055_h > _31034_h))) ? (_31059_h ? ((_31039_h && (_31057_h && (_31055_h > _31035_h))) ? 3u : 2u) : _31054_h) : 1u) : _31054_h;
+                    uint _31069_h = 1u & _31068_h;
+                    uint _31070_h = _31068_h >> 1u;
+                    precise float _31261_h = 0.5f + float(int(uint(int(_30961)) + _31069_h));
+                    precise float _31262_h = 0.5f + float(int(uint(int(_30967)) + _31070_h));
+                    precise float _31263_h = _30866 * _31261_h;
+                    float _31266_h = (_30949 || (_31261_h == 0.0f)) ? 0.0f : _31263_h;
+                    uint _31267_h = asuint(_31266_h);
+                    precise float _31268_h = _30874 * _31262_h;
+                    float _31271_h = (_30957 || (_31262_h == 0.0f)) ? 0.0f : _31268_h;
+                    uint _31272_h = asuint(_31271_h);
+                    bool _31277_h = abs(mad(_31266_h, 2.0f, -1.0f)) < 1.0f;
+                    bool _31279_h = abs(mad(_31271_h, 2.0f, -1.0f)) < 1.0f;
+                    float2 _uv1_h;
+                    float2 _ddx1_h;
+                    float2 _ddy1_h;
+                    quad_uv_grad((_30918 <= _30968) && (_30927 >= _30968) && _31277_h && _31279_h, _31267_h, _31272_h, _uv1_h, _ddx1_h, _ddy1_h);
                     uint _31630;
                     uint _31631;
                     uint _31632;
@@ -7733,13 +7813,10 @@ void comp_main()
                             precise float _31301 = _30929 + _30929;
                             float _31303 = asfloat(_31254);
                             float _31305 = mad(_31301, _30866, -1.0f);
-                            uint _31308 = WaveGetLaneIndex() & 4294967292u;
-                            float _31317 = asfloat(QuadReadLaneAt(_31267, 0u));
-                            float _31318 = asfloat(QuadReadLaneAt(_31272, 0u));
-                            precise float _31323 = asfloat(QuadReadLaneAt(_31267, 1u)) - _31317;
-                            precise float _31324 = asfloat(QuadReadLaneAt(_31267, 2u)) - _31317;
-                            precise float _31325 = asfloat(QuadReadLaneAt(_31272, 1u)) - _31318;
-                            precise float _31326 = asfloat(QuadReadLaneAt(_31272, 2u)) - _31318;
+                            float _31323 = _ddx1_h.x;
+                            float _31324 = _ddy1_h.x;
+                            float _31325 = _ddx1_h.y;
+                            float _31326 = _ddy1_h.y;
                             uint _31337 = asuint(asfloat(table_lists.Load<uint>((_590 >> 2u) * 4 + 0)));
                             uint _31338 = min(_31337, NULL_SLOT);
                             uint _31347 = asuint(asfloat(view_shifts.Load<uint>((min((min(_31337, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -7914,6 +7991,39 @@ void comp_main()
                     precise float _31850 = (-0.0f) - _31832;
                     float _31851 = ((2u == (7u & _31797)) || ((1u == (3u & _31797)) || (1u == (1u & (_31797 >> 6u))))) ? _31850 : _31832;
                     uint _31852 = uint(_31828);
+                    float _31855_h = frac(_31819);
+                    float _31857_h = (_31855_h >= 1.0f) ? 0.999999940395355224609375f : _31855_h;
+                    float _31864_h = frac(_31828);
+                    float _31866_h = (_31864_h >= 1.0f) ? 0.999999940395355224609375f : _31864_h;
+                    precise float _31867_h = 1.0f - _31857_h;
+                    precise float _31870_h = 1.0f - _31866_h;
+                    float _31871_h = mad(_31867_h, _31866_h, _31870_h);
+                    float _31875_h = mad(_31866_h, _31857_h, _31871_h);
+                    bool _31914_h = (0.0f < _31875_h) || (0.0f > _31875_h);
+                    precise float _31915_h = _31870_h * _31867_h;
+                    uint _31921_h = _31914_h ? asuint(((_31870_h == 0.0f) || (_31867_h == 0.0f)) ? 0.0f : _31915_h) : asuint(_31867_h);
+                    precise float _31922_h = _31875_h * _31847;
+                    uint _31929_h = _31914_h ? 0u : 4294967295u;
+                    float _31930_h = asfloat(_31914_h ? asuint(((_31875_h == 0.0f) || (_31847 == 0.0f)) ? 0.0f : _31922_h) : _31746);
+                    bool _31932_h = _31930_h > asfloat(_31921_h);
+                    bool _31934_h = _31914_h && _31932_h;
+                    uint _31943_h = _31934_h ? ((_31914_h && (_31932_h && (_31930_h > _31870_h))) ? (_31934_h ? ((_31914_h && (_31932_h && (_31930_h > _31871_h))) ? 3u : 2u) : _31929_h) : 1u) : _31929_h;
+                    uint _31944_h = 1u & _31943_h;
+                    uint _31945_h = _31943_h >> 1u;
+                    precise float _32129_h = 0.5f + float(int(uint(int(_31819)) + _31944_h));
+                    precise float _32130_h = 0.5f + float(int(uint(int(_31828)) + _31945_h));
+                    precise float _32131_h = _30866 * _32129_h;
+                    float _32134_h = (_30949 || (_32129_h == 0.0f)) ? 0.0f : _32131_h;
+                    uint _32135_h = asuint(_32134_h);
+                    precise float _32136_h = _30874 * _32130_h;
+                    float _32139_h = (_30957 || (_32130_h == 0.0f)) ? 0.0f : _32136_h;
+                    uint _32140_h = asuint(_32139_h);
+                    bool _32151_h = abs(mad(_32134_h, 2.0f, -1.0f)) < 1.0f;
+                    bool _32153_h = abs(mad(_32139_h, 2.0f, -1.0f)) < 1.0f;
+                    float2 _uv2_h;
+                    float2 _ddx2_h;
+                    float2 _ddy2_h;
+                    quad_uv_grad((_30927 >= _31824) && (_30918 <= _31824) && _32151_h && _32153_h, _32135_h, _32140_h, _uv2_h, _ddx2_h, _ddy2_h);
                     uint _32497;
                     uint _32498;
                     uint _32499;
@@ -8068,13 +8178,10 @@ void comp_main()
                             float _32182 = asfloat(_32121);
                             precise float _32184 = _32181 * _32171;
                             float _32188 = ((_32181 == 0.0f) || (_32171 == 0.0f)) ? 0.0f : _32184;
-                            uint _32191 = WaveGetLaneIndex() & 4294967292u;
-                            float _32200 = asfloat(QuadReadLaneAt(_32135, 0u));
-                            float _32201 = asfloat(QuadReadLaneAt(_32140, 0u));
-                            precise float _32206 = asfloat(QuadReadLaneAt(_32135, 1u)) - _32200;
-                            precise float _32207 = asfloat(QuadReadLaneAt(_32135, 2u)) - _32200;
-                            precise float _32208 = asfloat(QuadReadLaneAt(_32140, 1u)) - _32201;
-                            precise float _32209 = asfloat(QuadReadLaneAt(_32140, 2u)) - _32201;
+                            float _32206 = _ddx2_h.x;
+                            float _32207 = _ddy2_h.x;
+                            float _32208 = _ddx2_h.y;
+                            float _32209 = _ddy2_h.y;
                             uint _32220 = asuint(asfloat(table_lists.Load<uint>((_590 >> 2u) * 4 + 0)));
                             uint _32221 = min(_32220, NULL_SLOT);
                             uint _32230 = asuint(asfloat(view_shifts.Load<uint>((min((min(_32220, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -8258,9 +8365,9 @@ void comp_main()
                 float _33352 = asfloat(_33351);
                 float _33353 = min(_33352, 0.0f);
                 uint _33362 = uint(((_33351 & 2147483647u) > 2139095040u) ? min(_33353, 64.0f) : max(_33353, min(max(_33352, 0.0f), 64.0f)));
-                heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_106 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_360, _361)] = asfloat(_33362).xxxx;
                 if (0u == ((_104 << 2u) + _101))
                 {
+                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_106 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_360, _361)] = asfloat(_33362).xxxx;
                     uint _33379 = min((((_106 + 384u) >> 5u) << 2u), 2147483584u);
                     precise float _33380 = 0.015625f * _33293;
                     float _33383 = (_33293 == 0.0f) ? 0.0f : _33380;
@@ -8396,7 +8503,10 @@ void comp_main()
                                     heap_RWByteAddressBuffer(_33566).Store<uint>(_33592 * 4 + 0, (_33418 | _33417) | _33411);
                                     heap_RWByteAddressBuffer(_33566).Store<uint>((_33592 + 1u) * 4 + 0, _33412);
                                     heap_RWByteAddressBuffer(_33566).Store<uint>((_33592 + 2u) * 4 + 0, 0u);
-                                    heap_RWTexture2D_float4(_33584)[uint2(_360, _361)] = asfloat(WaveReadLaneFirst(asuint(heap_RWTexture2D_float4(_33584)[uint2(_360, _361)].xxxx.x)) | 1u).x;
+                                    if (WaveIsFirstLane())
+                                    {
+                                        heap_RWTexture2D_float4(_33584)[uint2(_360, _361)] = asfloat(asuint(heap_RWTexture2D_float4(_33584)[uint2(_360, _361)].xxxx.x) | 1u).x;
+                                    }
                                 }
                             }
                             _35440 = _33472;

@@ -1513,6 +1513,34 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
+/// Opt-in bias-current-color mask (`LARP_DLSS_BIAS_MASK=1`): feeds the
+/// title's FidelityFX reactive mask (`0xD8`) to NGX as
+/// `DLSS.Input.Bias.Current.Color.Mask`. Off by default because the reactive
+/// mask (and the FidelityFX-only transparency/composition mask at `0x108`)
+/// can cause shimmer under Preset M/F.
+fn bias_mask_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_DLSS_BIAS_MASK")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
+fn ffx_legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
+        (crate::ffx::STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),
+        (1 << 4, 0x800),
+        (1 << 5, 0x400),
+        (1 << 6, 0x200),
+        (1 << 8, 0x4),
+        (1 << 9, 0x10),
+        (1 << 0, 0),
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
+
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
@@ -1534,9 +1562,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let ctx = unsafe { &*ctx.cast::<Context>() };
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
+    // `0xD8` (reactive mask) and `0x108` (transparency & composition mask)
+    // are intentionally skipped by default to avoid Preset M/F shimmer;
+    // `LARP_DLSS_BIAS_MASK=1` passes `0xD8` as `DLSS.Input.Bias.Current.Color.Mask`.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let reactive = resource(0xD8);
+    let reactive_state: u32 = read(desc, 0x100);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1664,6 +1697,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        let bias_move = (bias_mask_on() && !reactive.is_null() && crate::resource::host_side(reactive).is_some())
+            .then_some(reactive_state)
+            .filter(|&s| s & crate::ffx::STATE_COMPUTE_READ == 0)
+            .map(ffx_legacy_state);
+        if let Some(from) = bias_move {
+            crate::barriers::title_transitions(list, &[(reactive as usize, u32::MAX, from, 0x40)]);
+        }
+        let bias_mask = if bias_mask_on() { input(list, reactive) } else { None };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let (result, reset) = {
             let _held = lock();
@@ -1683,10 +1724,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            if bias_mask_on() {
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias_mask.unwrap_or(std::ptr::null_mut()));
+            }
             map.set_f32(c"Jitter.Offset.X", if jitter[0].is_finite() { jitter[0] } else { 0.0 });
             map.set_f32(c"Jitter.Offset.Y", if jitter[1].is_finite() { jitter[1] } else { 0.0 });
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+            map.set_f32(c"MV.Scale.X", if scale[0].is_finite() && scale[0] != 0.0 { scale[0] } else { 1.0 });
+            map.set_f32(c"MV.Scale.Y", if scale[1].is_finite() && scale[1] != 0.0 { scale[1] } else { 1.0 });
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
@@ -1705,6 +1749,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
+        if let Some(from) = bias_move {
+            crate::barriers::title_transitions(list, &[(reactive as usize, u32::MAX, 0x40, from)]);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
