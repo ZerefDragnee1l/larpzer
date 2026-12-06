@@ -2596,11 +2596,11 @@ void run_copy(bool inc, uint lx, uint ly)
         RWTexture2D<float4> o220 = ResourceDescriptorHeap[sB_220];
         bool none = 0.0f == fmax_c(K.o19, K.o20);                 // 0x567c, 0x5684
         float3 s_out = float3(lmul(a120_4, S.x), lmul(a120_4, S.y), lmul(a120_4, S.z));
-        s_out = isfinite(s_out) ? max(s_out, 0.0f) : 0.0f;
-        float3 t_out = none ? float3(0.0f, 0.0f, 0.0f) : (isfinite(T) ? saturate(T) : float3(1.0f, 1.0f, 1.0f));
+        s_out = select(isfinite(s_out), max(s_out, 0.0f), float3(0.0f, 0.0f, 0.0f));
+        float3 t_out = none ? float3(0.0f, 0.0f, 0.0f) : select(isfinite(T), saturate(T), float3(1.0f, 1.0f, 1.0f));
         float d_out = isfinite(D) ? max(D, 0.0f) : (isfinite(K.z21) ? max(K.z21, 0.0f) : 0.0f);
         float3 f_out = float3(lmul(a120_4, F.x), lmul(a120_4, F.y), lmul(a120_4, F.z));
-        f_out = isfinite(f_out) ? max(f_out, 0.0f) : 0.0f;
+        f_out = select(isfinite(f_out), max(f_out, 0.0f), float3(0.0f, 0.0f, 0.0f));
         o260[uint2(K.px, K.py)] = float4(s_out, 0.0f);            // 0x56a8
         o240[uint2(K.px, K.py)] = float4(t_out, 1.0f);            // 0x56c4
         o1c0[uint2(K.px, K.py)] = float4(d_out, 0.0f, 0.0f, 0.0f);// 0x56e8

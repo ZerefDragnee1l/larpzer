@@ -611,7 +611,6 @@ impl Layout {
         // In the tail the pattern of the shifted position gives the mip's
         // offset inside the tail block.
         let y = y + m.tail.map_or(0, |t| t.y);
-<<<<<<<
         let z = z + m.tail.map_or(0, |t| t.z);
         let blocks = u64::from(y >> bh_l2) * u64::from(m.pitch >> bw_l2);
         (blocks << log2) + u64::from(self.pattern[1][(y & ((1 << bh_l2) - 1)) as usize] | self.pattern[2][z as usize])

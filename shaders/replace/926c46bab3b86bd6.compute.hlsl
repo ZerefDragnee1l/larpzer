@@ -2276,8 +2276,9 @@ void run_copy(bool inc, uint lx, uint ly)
         P float tz = mad(asfloat(0x3a800000u), dd, T.z);
         bool none = 0.0f == m3;
         float3 s_out = float3(ix, iy, iz);
-        s_out = isfinite(s_out) ? max(s_out, 0.0f) : 0.0f;
-        float3 t_out = none ? float3(0.0f, 0.0f, 0.0f) : (isfinite(float3(tx, ty, tz)) ? saturate(float3(tx, ty, tz)) : float3(1.0f, 1.0f, 1.0f));
+        s_out = select(isfinite(s_out), max(s_out, 0.0f), float3(0.0f, 0.0f, 0.0f));
+        float3 tv = float3(tx, ty, tz);
+        float3 t_out = none ? float3(0.0f, 0.0f, 0.0f) : select(isfinite(tv), saturate(tv), float3(1.0f, 1.0f, 1.0f));
         o180[uint2(K.px, K.py)] = float4(s_out, 0.0f);            // 0x4b64
         o160[uint2(K.px, K.py)] = float4(t_out, 1.0f);            // 0x4b6c
     }

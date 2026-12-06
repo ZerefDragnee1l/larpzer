@@ -3524,7 +3524,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 .iter()
                 .any(|&(s, e)| s == cur_start || (s < cur_end && cur_start < e))
             {
-                let res = if at.is_err() { scratch.as_deref() } else { None };
+                let res = if at.is_err() { scratch.as_ref() } else { None };
                 l4.ResourceBarrier(&[uav_barrier(res)]);
                 active_scratch.clear();
             }

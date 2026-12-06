@@ -343,7 +343,8 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(_all: bool) {
+fn drain_held(all: bool) {
+    let _ = all;
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;

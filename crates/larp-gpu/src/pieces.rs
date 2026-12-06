@@ -424,7 +424,7 @@ impl State {
     /// Drops completely empty non-sparse `Large` fallback buffers once idle for
     /// [`LARGE_IDLE_MS`] and finished on the GPU, returning them to be dropped outside [`STATE`].
     fn reap_empty_large(&mut self) -> Vec<SettledDrop> {
-        let (now, finished) = (crate::host::now_ms(), crate::host::finished());
+        let (now, finished) = (crate::host::now_ms(), crate::host::safe_stamp());
         let empty_slots: Vec<u32> = self
             .buffers
             .iter()
