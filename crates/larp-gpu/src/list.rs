@@ -1774,6 +1774,222 @@ extern "system" fn clear_dsv(
     };
 }
 
+fn resolve_clear_uav_view(cpu: u64, gpu: u64, resource: This) -> Option<(crate::descriptor::View, This)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let view = crate::descriptor::view(cpu)
+        .or_else(|| crate::descriptor::view(gpu))
+        .filter(|v| matches!(v, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)))
+        .or_else(|| {
+            if resource.is_null() {
+                return None;
+            }
+            let copy = crate::resource::host_copy(resource)?;
+            // SAFETY: a live resource.
+            let allow_uav = unsafe { copy.texture.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+            (allow_uav || crate::resource::twin_resource(resource).is_some())
+                .then_some(crate::descriptor::View::Unordered(resource as usize, 0, None))
+        })?;
+    let track = if !resource.is_null() {
+        resource
+    } else if let crate::descriptor::View::Unordered(r, ..) = view {
+        r as This
+    } else {
+        resource
+    };
+    Some((view, track))
+}
+
+fn prepare_clear_uav(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    count: u32,
+    rects: *const Rect,
+) -> Option<(
+    crate::descriptor::View,
+    This,
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+    Vec<windows::Win32::Foundation::RECT>,
+)> {
+    if count > 0 && rects.is_null() {
+        return None;
+    }
+    let _list = host_list(this)?;
+    let host = crate::host::host()?;
+    let (view, track) = resolve_clear_uav_view(cpu, gpu, resource)?;
+    let host_cpu = host.uav_slot();
+    let host_res = crate::descriptor::host::make_uav(&view, host_cpu)?;
+    let rects = if count > 0 && !rects.is_null() {
+        // SAFETY: the title passes `count` rectangles, laid out as `RECT`.
+        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    Some((view, track, host_res, host_cpu, rects))
+}
+
+fn note_uav_clear_use(
+    list: &crate::host::HostList,
+    view: &crate::descriptor::View,
+    track: This,
+    host_res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    if !track.is_null() && crate::resource::host_side(track).is_some() {
+        uses(list, track, UNORDERED_ACCESS);
+    } else if let Some((shadow, addr, len)) = crate::descriptor::host::buffer_copy(view) {
+        shadow.refresh(list, addr, len, crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, len));
+        shadow.gpu_writes(list, addr, len);
+    }
+    list.keep(host_res);
+}
+
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    let _zone = larp_tracy::zone_fine!("list: clear uav uint");
+    // SAFETY: the title passes four uints (null is tolerated).
+    let Some(values) = (unsafe { values.as_ref() }) else {
+        return;
+    };
+    let Some((view, track, host_res, host_cpu, rects)) = prepare_clear_uav(this, gpu, cpu, resource, count, rects) else {
+        return;
+    };
+    with_state(this, |list, state| {
+        let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
+            return;
+        };
+        note_uav_clear_use(list, &view, track, &host_res);
+        // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
+        unsafe {
+            list.list.ClearUnorderedAccessViewUint(
+                host_gpu,
+                host_cpu,
+                &host_res,
+                values,
+                &rects,
+            );
+        }
+    });
+}
+
+extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    let _zone = larp_tracy::zone_fine!("list: clear uav float");
+    // SAFETY: the title passes four floats (null is tolerated).
+    let Some(values) = (unsafe { values.as_ref() }) else {
+        return;
+    };
+    let Some((view, track, host_res, host_cpu, rects)) = prepare_clear_uav(this, gpu, cpu, resource, count, rects) else {
+        return;
+    };
+    with_state(this, |list, state| {
+        let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
+            return;
+        };
+        note_uav_clear_use(list, &view, track, &host_res);
+        // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
+        unsafe {
+            list.list.ClearUnorderedAccessViewFloat(
+                host_gpu,
+                host_cpu,
+                &host_res,
+                values,
+                &rects,
+            );
+        }
+    });
+}
+
+#[repr(C)]
+struct DiscardRegion {
+    num_rects: u32,
+    rects: *const Rect,
+    first_subresource: u32,
+    num_subresources: u32,
+}
+
+extern "system" fn discard_resource(
+    this: This,
+    resource: This,
+    region: *const DiscardRegion,
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DISCARD_REGION, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let _zone = larp_tracy::zone_fine!("list: discard resource");
+    let (Some(list), Some(copy)) = (host_list(this), (!resource.is_null()).then(|| crate::resource::host_copy(resource)).flatten()) else {
+        return;
+    };
+    if copy.rest().is_some() {
+        return;
+    }
+    // SAFETY: a live resource.
+    let d = unsafe { copy.texture.GetDesc() };
+    let allow = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    if d.Flags.0 & allow == 0 {
+        return;
+    }
+    let mips = u32::from(d.MipLevels).max(1);
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize).max(1)
+    };
+    let total = mips.saturating_mul(slices);
+    let mut clamped: Option<D3D12_DISCARD_REGION> = None;
+    let mut has_rects = false;
+    if !region.is_null() {
+        // SAFETY: the title passes a `DiscardRegion`.
+        let r = unsafe { &*region };
+        if (r.num_rects > 0) != (!r.rects.is_null()) || r.num_subresources == 0 || r.first_subresource >= total {
+            return;
+        }
+        has_rects = r.num_rects > 0;
+        let num_subresources = r.num_subresources.min(total - r.first_subresource);
+        clamped = Some(D3D12_DISCARD_REGION {
+            NumRects: r.num_rects,
+            pRects: r.rects.cast(),
+            FirstSubresource: r.first_subresource,
+            NumSubresources: num_subresources,
+        });
+    }
+    let Some(layout) = list.layout_now(&copy) else {
+        return;
+    };
+    if matches!(layout, 2 | 3 | 4) {
+        list.keep(&copy.texture);
+        // SAFETY: an open list, a live discardable texture in a writable layout, and validated region.
+        unsafe { list.list.DiscardResource(&copy.texture, clamped.as_ref().map(std::ptr::from_ref)) };
+    } else if layout != crate::barriers::LAYOUT_UNDEFINED && !has_rects {
+        let sub = match clamped {
+            Some(r) if r.NumSubresources < total => [r.FirstSubresource, 0, 0, 0, 0, 0],
+            _ => [u32::MAX, 0, 0, 0, 0, 0],
+        };
+        list.keep(&copy.texture);
+        crate::barriers::discard_texture(list, &copy.texture, sub, layout);
+    }
+}
+
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
@@ -2650,7 +2866,7 @@ fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, byt
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 55] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2691,6 +2907,9 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8
+    (54, clear_uav_float as *const ()),           // 0x1b0
+    (55, discard_resource as *const ()),          // 0x1b8
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds

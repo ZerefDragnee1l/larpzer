@@ -406,6 +406,29 @@ fn record_on(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[T
     }
 }
 
+/// Records an enhanced discard transition (`LAYOUT_UNDEFINED -> layout`) on
+/// `texture` for `list`, dropping prior contents cleanly across any layout.
+pub(crate) fn discard_texture(
+    list: &crate::host::HostList,
+    texture: &ID3D12Resource,
+    sub: [u32; 6],
+    layout: u32,
+) {
+    use windows::core::Interface;
+    if layout == LAYOUT_UNDEFINED {
+        return;
+    }
+    let barrier = Texture {
+        sync: [SYNC_NONE, SYNC_ALL],
+        access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS],
+        layout: [LAYOUT_UNDEFINED, layout],
+        resource: texture.as_raw(),
+        sub,
+        flags: 0,
+    };
+    record(&list.list7, &[], &[barrier]);
+}
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),

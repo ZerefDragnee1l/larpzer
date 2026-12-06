@@ -1907,7 +1907,7 @@ impl Shadow {
     /// lie 8 past an element) has no line below it to start from, and is
     /// left null. Every other copy is a buffer of its own with no heap to
     /// place in: its views off its elements are left null. Unordered views
-    /// off an element are not made here at all (`crate::descriptor::host`
+    /// off an element use this same placed buffer (`crate::descriptor::host`
     /// `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;

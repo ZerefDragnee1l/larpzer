@@ -1521,9 +1521,13 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
-        self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
+        if crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index)) {
+            self.set_shift(index, 0);
+            self.keep_shown(index, buffer);
+        } else {
+            self.set_shift(index, 0);
+            self.keep(index, None);
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -2158,6 +2162,14 @@ macro_rules! once {
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
+    // Promote single cubes to 1-cube arrays so all RDNA2 `dim = 3` image ops
+    // lower uniformly as DXIL `TextureCubeArray`.
+    if words[1] == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 {
+        words[1] = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32;
+        words[8] = words[6];
+        words[6] = 0;
+        words[7] = 1;
+    }
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)
@@ -2803,7 +2815,9 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if !crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at) {
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -2825,6 +2839,7 @@ fn buffer_uav(
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    track_shows: bool,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
     let Some(shadow) = crate::shadow::found(address, len) else {
@@ -2863,22 +2878,40 @@ fn buffer_uav(
     };
     let window = raw_window(offset, buffer.FirstElement, buffer.NumElements, untyped);
     let shift = window.map_or(0, |w| w.2);
+    let mut on_grid: Option<(ID3D12Resource, u64)> = None;
     if let Some((first, count, _)) = window {
         buffer.FirstElement = first;
         buffer.NumElements = count;
         buffer.StructureByteStride = 0;
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     } else {
+        let mut start = offset;
         if element == 0 || offset % element != 0 {
-            once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
-            left_null(w::OFF_ELEMENT, true, address, len, element, buffer.FirstElement);
-            null_buffer(w::OFF_ELEMENT);
-            return None;
+            let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
+            let Some((grid, at, bytes)) = grid else {
+                once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
+                let why = match () {
+                    () if element == 0 => w::REFUSED,
+                    () if shadow.has_grids() => w::OFF_ELEMENT_NO_ALIAS,
+                    () => w::OFF_ELEMENT,
+                };
+                left_null(why, true, address, len, element, buffer.FirstElement);
+                null_buffer(why);
+                return None;
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::nullviews::{BUFFER_MADE, MADE_ON_GRID, MADE_ON_GRID_12};
+                BUFFER_MADE[MADE_ON_GRID].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                BUFFER_MADE[MADE_ON_GRID_12].fetch_add(u64::from(element == 12), std::sync::atomic::Ordering::Relaxed);
+            }
+            start = at;
+            on_grid = Some((grid, bytes));
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement += start / element;
     }
     buffer.CounterOffsetInBytes = 0;
-    let width = shadow.host_shape().0;
+    let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
@@ -2905,12 +2938,16 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
+    let on_grid = on_grid.map(|g| g.0);
+    let target = on_grid.as_ref().unwrap_or(&shadow.buffer);
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
+            .CreateUnorderedAccessView(target, None::<&ID3D12Resource>, Some(&desc), at)
     };
-    crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
+    if track_shows {
+        crate::shows::wrote(at, Some(target), "as an unordered buffer view");
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         true,
@@ -2919,7 +2956,7 @@ fn buffer_uav(
         window.map(|w| w.2),
         offset,
     );
-    Some((Some(shadow.buffer.clone()), shift))
+    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }
 
 /// Whether the mips and slices a view names are ones `texture` has.
@@ -2955,6 +2992,13 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
             2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
             // Texture1D and Texture2D arrays.
             3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            // TextureCubeArray: First2DArrayFace + 6 * NumCubes within depth.
+            10 => {
+                within(words[at], words[at + 1], mips)
+                    && words[at + 2] < depth
+                    && words[at + 3] > 0
+                    && u64::from(words[at + 3]) * 6 <= u64::from(depth - words[at + 2])
+            }
             _ => true,
         }
     };
@@ -3181,6 +3225,20 @@ fn constant_bytes(size: u32) -> u32 {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_with(view, at, true)
+}
+
+/// Builds a non-shader-visible unordered access view at `cpu_at` for
+/// `ClearUnorderedAccessView*` without registering `cpu_at` in `crate::shows`,
+/// returning the resolved host resource when `view` is a valid UAV.
+pub(crate) fn make_uav(view: &View, cpu_at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if !matches!(view, View::Unordered(..) | View::Placed(true, ..)) || crate::texevents::takes(view) {
+        return None;
+    }
+    make_with(view, cpu_at, false).and_then(|(kept, _)| kept)
+}
+
+fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3260,10 +3318,10 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some(copy) = crate::resource::host_copy(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, track_shows)
                     }
                     _ => None,
                 };
@@ -3292,14 +3350,16 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     let twin = crate::resource::twin_plane_resource(resource)?;
                     Some((twin, twin_uav(twin, desc.as_ref())?))
                 });
+            let is_twin = twin.is_some();
             let texture = match twin {
                 Some((twin, view)) => {
                     desc = Some(view);
                     twin
                 }
-                None => texture,
+                None => &copy.texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
+            let casts = if is_twin { &[] } else { copy.casts() };
+            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, casts) {
                 return None;
             }
             if let Some(d) = &desc
@@ -3316,7 +3376,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     at,
                 )
             };
-            crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
+            if track_shows {
+                crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
+            }
             Some((Some(texture.clone()), 0))
         }
         View::Sampler(words) => {
@@ -3341,7 +3403,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 return make_event(view, at).map(|(kept, _)| (kept, 0));
             }
             if let Some(view) = placed_texture_with(view, true) {
-                let made = make(&view, at);
+                let made = make_with(&view, at, track_shows);
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
                     && let View::Shader(r, _) = view
@@ -3371,7 +3433,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let (address, len) = buffer_extent(view)?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at)
+                buffer_uav(address, len, uav_desc(words), at, track_shows)
             } else {
                 buffer_srv(address, len, srv_desc(words), at)
             }
