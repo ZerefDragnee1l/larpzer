@@ -535,6 +535,8 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// Estimated host-driver memory footprint of this PSO (from its cached blob).
+    pub(crate) estimated_bytes: u64,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -802,6 +804,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                estimated_bytes: (super::blobs::last_blob_bytes() as u64).max(128 << 10),
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -864,6 +867,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                estimated_bytes: (super::blobs::last_blob_bytes() as u64).max(128 << 10),
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -992,6 +996,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            estimated_bytes: (super::blobs::last_blob_bytes() as u64).max(128 << 10),
             card_name: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);

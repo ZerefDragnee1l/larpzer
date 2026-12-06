@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -60,10 +61,83 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: Mutex<Option<Arc<[u8]>>>,
+    container_len: usize,
+    #[cfg(feature = "diagnostics")]
+    entry: OnceLock<Option<String>>,
+    builder_spilled: OnceLock<bool>,
+    saved_to_catalog: AtomicBool,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+}
+
+impl Shader {
+    pub(crate) fn container_len(&self) -> usize {
+        self.container_len
+    }
+
+    pub(crate) fn container_bytes(&self) -> Option<Arc<[u8]>> {
+        if let Some(bytes) = self.container.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(Arc::clone(bytes));
+        }
+        if self.saved_to_catalog.load(Ordering::Acquire) {
+            return created::load_shader_container(&self.hash).map(Arc::from);
+        }
+        None
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn entry_name_cached(&self) -> Option<&str> {
+        self.entry
+            .get_or_init(|| {
+                let bytes = self.container_bytes()?;
+                extract_entry_name(&bytes).map(str::to_owned)
+            })
+            .as_deref()
+    }
+
+    pub(crate) fn is_builder_spilled(&self) -> bool {
+        *self.builder_spilled.get_or_init(|| {
+            use larp_shader::{Container, FourCC};
+            if self.stage != "compute" {
+                return false;
+            }
+            let Some(bytes) = self.container_bytes() else {
+                return false;
+            };
+            let Ok(c) = Container::parse(&bytes) else {
+                return false;
+            };
+            c.part(FourCC::DXIL)
+                .and_then(|part| larp_shader::native_programs(part.data).ok())
+                .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+        })
+    }
+
+    pub(crate) fn mark_saved_to_catalog(&self) {
+        self.saved_to_catalog.store(true, Ordering::Release);
+        self.try_release_container();
+    }
+
+    pub(crate) fn try_release_container(&self) {
+        if self.translated.get().is_none() {
+            return;
+        }
+        let can_release = self.saved_to_catalog.load(Ordering::Acquire)
+            || (blobs::dir().is_none() && self.stage != "pixel");
+        if !can_release {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ = self.entry_name_cached();
+        if self.stage == "compute" {
+            let _ = self.is_builder_spilled();
+        }
+        if let Some(old) = self.container.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            KEPT[1].fetch_sub(old.len() as u64, Ordering::Relaxed);
+        }
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -72,12 +146,23 @@ impl std::fmt::Debug for Shader {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+fn extract_entry_name(container: &[u8]) -> Option<&str> {
+    const END: &[u8] = b"_Wrapped";
+    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
+    let start = container[..end]
+        .iter()
+        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .map_or(0, |i| i + 1);
+    std::str::from_utf8(&container[start..end]).ok()
+}
+
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// kept and the bytes of their host code.
+static KEPT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations and their bytes.
@@ -104,17 +189,29 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            KEPT[0].fetch_add(1, Ordering::Relaxed);
+            KEPT[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: Mutex::new(Some(Arc::from(bytes))),
+                container_len: bytes.len(),
+                #[cfg(feature = "diagnostics")]
+                entry: OnceLock::new(),
+                builder_spilled: OnceLock::new(),
+                saved_to_catalog: AtomicBool::new(false),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
         })
         .clone()
+}
+
+/// `full` was computed from these bytes already stored in `created-shaders.bin`.
+fn shader_hashed_saved(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
+    let shader = shader_hashed(stage, bytes, full);
+    shader.mark_saved_to_catalog();
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
@@ -141,17 +238,21 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        timed(
+        let out = timed(
             &self.translated,
             || {
+                let Some(container) = self.container_bytes() else {
+                    tracing::warn!(stage = self.stage, hash = %self.hash, "shader: raw container unavailable for translation");
+                    return None;
+                };
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&container, false);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                    && let Some(t) = untranslated(&container, &self.hash, self.stage)
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -168,7 +269,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -232,7 +333,7 @@ impl Shader {
                 }
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() && self.stage == "pixel" {
-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
+                    let kills = larp_shader::emit::live_quad_kills(&container);
                     if kills > 0 {
                         use std::sync::atomic::Ordering::Relaxed;
                         LIVE_QUADS[0].fetch_add(1, Relaxed);
@@ -243,7 +344,7 @@ impl Shader {
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() {
                     use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                    for (k, n) in larp_shader::emit::lane_reads(&container).into_iter().enumerate() {
                         if n > 0 {
                             LANE_READS[2 * k].fetch_add(1, Relaxed);
                             LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
@@ -252,7 +353,9 @@ impl Shader {
                 }
                 done.ok()
             },
-        )
+        );
+        self.try_release_container();
+        out
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
@@ -276,12 +379,16 @@ impl Shader {
                     }
                     return None;
                 }
+                let Some(container) = self.container_bytes() else {
+                    tracing::warn!(hash = %self.hash, "quad mask variant: raw container unavailable, draws with a quad sample mask are drawn whole");
+                    return None;
+                };
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&container, true);
                 drop(zone);
                 match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
+                        let first = depth_first(&container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -377,7 +484,12 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
+        container: Mutex::new(None),
+        container_len: 0,
+        #[cfg(feature = "diagnostics")]
+        entry: OnceLock::new(),
+        builder_spilled: OnceLock::new(),
+        saved_to_catalog: AtomicBool::new(false),
         translated,
         quad: OnceLock::new(),
     }))
@@ -445,17 +557,8 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
 /// one is dropped (`draw.rs`).
 /// Whether `shaders` are a pipeline of the structure builder.
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use larp_shader::{Container, FourCC};
     let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| larp_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    shader.is_builder_spilled()
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -566,7 +669,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
+        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container_len(), hash = %shader.hash, "pipeline: first bind");
     }
 }
 

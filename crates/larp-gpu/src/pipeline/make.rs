@@ -164,11 +164,11 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         let prewarming = PREWARMING.load(Ordering::Relaxed);
-        let hot = !prewarming
+        let want_resident = !prewarming
             && !self.computes()
             && self.preload_resident.load(Ordering::Relaxed)
-            && preload_resident_enabled();
-        let warming = !self.computes() && !hot && self.asked.load(Ordering::Relaxed) == u64::MAX;
+            && under_resident_budget();
+        let warming = !self.computes() && !want_resident && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -184,6 +184,9 @@ impl Pending {
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
+                for s in &self.shaders {
+                    s.try_release_container();
+                }
                 return;
             }
             made = host();
@@ -200,7 +203,7 @@ impl Pending {
         } else {
             made.is_none()
                 || compute
-                || hot
+                || want_resident
                 || {
                     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -212,9 +215,12 @@ impl Pending {
                 }
         };
         if keep {
+            if want_resident && let Some(ref p) = made {
+                RESIDENT_BYTES.fetch_add(p.estimated_bytes, Ordering::Relaxed);
+            }
             let kept = if compute {
                 &KEPT_COMPUTE
-            } else if hot {
+            } else if want_resident {
                 &KEPT_HOT
             } else {
                 &KEPT_FOR_DRAWS
@@ -229,6 +235,9 @@ impl Pending {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
+        }
+        for s in &self.shaders {
+            s.try_release_container();
         }
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -263,7 +272,7 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| format!("{} {} {}", s.stage, s.hash, s.entry_name_cached().unwrap_or("?")))
             .collect();
         named.join(", ")
     }
@@ -279,19 +288,6 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
     }
     key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
     key.finalize().to_hex()[..32].to_owned()
-}
-
-/// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn entry_name(container: &[u8]) -> Option<&str> {
-    const END: &[u8] = b"_Wrapped";
-    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
-    let start = container[..end]
-        .iter()
-        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-        .map_or(0, |i| i + 1);
-    std::str::from_utf8(&container[start..end]).ok()
 }
 
 /// A draw or dispatch with `p` was dropped while it was being made
@@ -348,12 +344,20 @@ static KEPT_HOT: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
-const DEFAULT_HOT_MAX: usize = 4096;
+static RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResidentPolicy {
+    Off,
+    All,
+    BudgetBytes(u64),
+}
 
 /// Parses `LARP_PRELOAD_HOT_MAX`: `"0"` / `"off"` / `"false"` disables hot-PSO
 /// resident preloading, `"all"` / `"max"` / `"unlimited"` keeps every hot
-/// graphics pipeline resident, and a numeric string overrides the default 4,096.
+/// graphics pipeline resident, and a numeric string overrides 4,096.
 fn parse_hot_max(raw: Option<&str>) -> usize {
+    const DEFAULT_HOT_MAX: usize = 4096;
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return DEFAULT_HOT_MAX;
     };
@@ -364,28 +368,96 @@ fn parse_hot_max(raw: Option<&str>) -> usize {
     }
 }
 
-fn hot_max() -> usize {
-    static MAX: OnceLock<usize> = OnceLock::new();
-    *MAX.get_or_init(|| {
-        let max = parse_hot_max(std::env::var("LARP_PRELOAD_HOT_MAX").ok().as_deref());
-        tracing::info!(hot_max = max, "pipelines: hot-PSO resident preload cap (LARP_PRELOAD_HOT_MAX)");
-        max
-    })
+/// Computes the automatic RAM budget (20% of available physical RAM, clamped to
+/// `[512 MiB, 8192 MiB]`; defaults to `1024 MiB` when available RAM is unknown).
+fn auto_resident_budget_bytes(avail_ram: Option<u64>) -> u64 {
+    avail_ram.map_or(1024 << 20, |avail| (avail / 5).clamp(512 << 20, 8192 << 20))
+}
+
+/// Resolves resident PSO preloading policy and optional Tier-1 count limit:
+/// - `LARP_PRELOAD_RESIDENT`: `"0"`/`"off"`/`"false"` -> `Off`; `"all"`/`"max"`/`"unlimited"` -> `All`
+/// - `LARP_PRELOAD_RESIDENT_MB`: `"0"`/`"off"`/`"false"` -> `Off`; `"all"`/`"max"`/`"unlimited"` -> `All`; `<N>` -> `BudgetBytes(N MiB)`
+/// - `LARP_PRELOAD_HOT_MAX` (legacy opt-in): caps Tier-1 hot graphics pipelines (or `Off` if `0`)
+/// - Default: automatic `BudgetBytes` from available physical RAM (`auto_resident_budget_bytes`).
+fn parse_resident_config(
+    resident_env: Option<&str>,
+    resident_mb_env: Option<&str>,
+    hot_max_env: Option<&str>,
+    avail_ram: Option<u64>,
+) -> (ResidentPolicy, usize) {
+    fn non_empty(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|v| !v.is_empty())
+    }
+    if let Some(raw) = non_empty(resident_env) {
+        match raw.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => return (ResidentPolicy::Off, 0),
+            "all" | "max" | "unlimited" => return (ResidentPolicy::All, usize::MAX),
+            _ => {}
+        }
+    }
+    if let Some(raw_mb) = non_empty(resident_mb_env) {
+        match raw_mb.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => return (ResidentPolicy::Off, 0),
+            "all" | "max" | "unlimited" => return (ResidentPolicy::All, usize::MAX),
+            other => {
+                if let Ok(mb) = other.parse::<u64>() {
+                    return if mb == 0 {
+                        (ResidentPolicy::Off, 0)
+                    } else {
+                        (ResidentPolicy::BudgetBytes(mb.saturating_mul(1 << 20)), usize::MAX)
+                    };
+                }
+            }
+        }
+    } else if let Some(raw_hot) = non_empty(hot_max_env) {
+        let cap = parse_hot_max(Some(raw_hot));
+        return if cap == 0 {
+            (ResidentPolicy::Off, 0)
+        } else {
+            (ResidentPolicy::All, cap)
+        };
+    }
+    (ResidentPolicy::BudgetBytes(auto_resident_budget_bytes(avail_ram)), usize::MAX)
 }
 
 /// Set while `prewarm_catalog` runs offline so hot graphics pipelines are
 /// not retained in memory inside the CLI process.
 static PREWARMING: AtomicBool = AtomicBool::new(false);
 
-fn preload_resident_enabled() -> bool {
+fn resident_config() -> (ResidentPolicy, usize) {
     if PREWARMING.load(Ordering::Relaxed) {
-        return false;
+        return (ResidentPolicy::Off, 0);
     }
-    static ENV_ON: OnceLock<bool> = OnceLock::new();
-    *ENV_ON.get_or_init(|| {
-        !std::env::var("LARP_PRELOAD_RESIDENT")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    static CONFIG: OnceLock<(ResidentPolicy, usize)> = OnceLock::new();
+    *CONFIG.get_or_init(|| {
+        let res = std::env::var("LARP_PRELOAD_RESIDENT").ok();
+        let res_mb = std::env::var("LARP_PRELOAD_RESIDENT_MB").ok();
+        let hot_max = std::env::var("LARP_PRELOAD_HOT_MAX").ok();
+        let avail = crate::host::available_physical_ram();
+        let cfg = parse_resident_config(res.as_deref(), res_mb.as_deref(), hot_max.as_deref(), avail);
+        match cfg.0 {
+            ResidentPolicy::Off => tracing::info!("pipelines: resident PSO preloading disabled"),
+            ResidentPolicy::All if cfg.1 < usize::MAX => tracing::info!(
+                hot_max = cfg.1,
+                "pipelines: legacy Tier-1 hot-PSO resident preload cap (LARP_PRELOAD_HOT_MAX)"
+            ),
+            ResidentPolicy::All => tracing::info!("pipelines: keeping ALL listed graphics PSOs resident (unbounded)"),
+            ResidentPolicy::BudgetBytes(bytes) => tracing::info!(
+                budget_mb = bytes >> 20,
+                available_ram_mb = avail.map_or(0, |a| a >> 20),
+                "pipelines: smart RAM-budgeted tiered resident PSO preloading enabled"
+            ),
+        }
+        cfg
     })
+}
+
+fn under_resident_budget() -> bool {
+    match resident_config().0 {
+        ResidentPolicy::Off => false,
+        ResidentPolicy::All => true,
+        ResidentPolicy::BudgetBytes(limit) => RESIDENT_BYTES.load(Ordering::Relaxed) < limit,
+    }
 }
 
 /// Signalled whenever a worker has made a pipeline.
@@ -971,15 +1043,21 @@ fn listed() {
         let list = super::created::list();
         LISTED_COUNT.store(list.len(), Ordering::Relaxed);
         let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
+        let dir_path = super::blobs::dir().map(|d| d.as_path());
+        let mut stored = super::created::ListedShaders::new_indexed(dir_path, &bytes);
         let with_variant = super::created::quads();
-        let cap = if preload_resident_enabled() { hot_max() } else { 0 };
-        let hot_keys: std::collections::HashSet<String> = if cap > 0 {
-            super::created::hots_ordered().into_iter().take(cap).collect()
-        } else {
-            std::collections::HashSet::new()
-        };
-        let [mut queued, mut variants, mut without_shader, mut hot_marked] = [0u64; 4];
+        let hots = super::created::hots_ordered();
+        let hot_rank: HashMap<String, usize> =
+            hots.into_iter().enumerate().map(|(i, k)| (k, i)).collect();
+        let (policy, hot_count_cap) = resident_config();
+
+        let mut tier0_compute: Vec<Arc<Pending>> = Vec::new();
+        let mut tier1_hot: Vec<(usize, u8, Arc<Pending>)> = Vec::new();
+        let mut tier2_quad: Vec<Arc<Pending>> = Vec::new();
+        let mut tier3_mesh: Vec<Arc<Pending>> = Vec::new();
+        let mut tier4_rest: Vec<Arc<Pending>> = Vec::new();
+        let [mut variants, mut without_shader] = [0u64; 2];
+
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -992,30 +1070,87 @@ fn listed() {
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
-            if !p.computes() && p.graphics.is_some() && hot_keys.contains(p.key()) {
-                p.preload_resident.store(true, Ordering::Relaxed);
-                hot_marked += 1;
+            if p.computes() {
+                tier0_compute.push(p);
+                continue;
             }
-            queue(&p);
-            queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
+            let has_quad = p.graphics.is_some() && with_variant.contains(p.key());
+            let p_hot = hot_rank.get(p.key()).copied();
+            if let Some(rank) = p_hot {
+                tier1_hot.push((rank, 0, Arc::clone(&p)));
+            } else if has_quad {
+                tier2_quad.push(Arc::clone(&p));
+            } else if p.shaders.iter().any(|s| matches!(s.stage, "mesh" | "amplification")) {
+                tier3_mesh.push(Arc::clone(&p));
+            } else {
+                tier4_rest.push(Arc::clone(&p));
+            }
+            if has_quad {
                 let q = shared(Pending::quad_of(&p));
-                if hot_keys.contains(q.key()) {
-                    q.preload_resident.store(true, Ordering::Relaxed);
-                    hot_marked += 1;
+                if let Some(rank) = p_hot {
+                    tier1_hot.push((rank, 1, q));
+                } else if let Some(rank) = hot_rank.get(q.key()).copied() {
+                    tier1_hot.push((rank, 1, q));
+                } else {
+                    tier2_quad.push(q);
                 }
-                queue(&q);
                 variants += 1;
             }
+        }
+        tier1_hot.sort_unstable_by_key(|(rank, sub, _)| (*rank, *sub));
+
+        let mut resident_marked = 0u64;
+        if policy != ResidentPolicy::Off {
+            if hot_count_cap < usize::MAX {
+                for (_, _, p) in tier1_hot.iter().take(hot_count_cap) {
+                    p.preload_resident.store(true, Ordering::Relaxed);
+                    resident_marked += 1;
+                }
+            } else {
+                for p in tier1_hot
+                    .iter()
+                    .map(|(_, _, p)| p)
+                    .chain(tier2_quad.iter())
+                    .chain(tier3_mesh.iter())
+                    .chain(tier4_rest.iter())
+                {
+                    p.preload_resident.store(true, Ordering::Relaxed);
+                    resident_marked += 1;
+                }
+            }
+        }
+
+        let tier_counts = [
+            tier0_compute.len(),
+            tier1_hot.len(),
+            tier2_quad.len(),
+            tier3_mesh.len(),
+            tier4_rest.len(),
+        ];
+        let mut queued = 0u64;
+        for p in tier0_compute
+            .into_iter()
+            .chain(tier1_hot.into_iter().map(|(_, _, p)| p))
+            .chain(tier2_quad)
+            .chain(tier3_mesh)
+            .chain(tier4_rest)
+        {
+            queue(&p);
+            queued += 1;
         }
         tracing::info!(
             listed = list.len(),
             queued,
+            tier0_compute = tier_counts[0],
+            tier1_hot = tier_counts[1],
+            tier2_quad = tier_counts[2],
+            tier3_mesh = tier_counts[3],
+            tier4_rest = tier_counts[4],
             quad_mask_variants = variants,
-            hot_resident = hot_marked,
+            resident_marked,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
-            "pipelines: those of the title's creations in earlier runs are queued"
+            "pipelines: those of the title's creations in earlier runs are queued by priority tier"
         );
         LISTED_QUEUED.store(true, Ordering::Release);
     });
@@ -1591,6 +1726,7 @@ fn say_drained() {
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_hot = KEPT_HOT.load(Ordering::Relaxed),
+            resident_pso_mb = RESIDENT_BYTES.load(Ordering::Relaxed) >> 20,
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -1794,5 +1930,51 @@ mod tests {
         assert_eq!(parse_hot_max(Some(" 2048 ")), 2048);
         assert_eq!(parse_hot_max(Some("-5")), 4096);
         assert_eq!(parse_hot_max(Some("invalid")), 4096);
+    }
+
+    #[test]
+    fn auto_resident_budget_scales_and_clamps_correctly() {
+        assert_eq!(auto_resident_budget_bytes(None), 1024 << 20);
+        assert_eq!(auto_resident_budget_bytes(Some(1 << 30)), 512 << 20);
+        assert_eq!(auto_resident_budget_bytes(Some(16 << 30)), (16 << 30) / 5);
+        assert_eq!(auto_resident_budget_bytes(Some(32 << 30)), (32 << 30) / 5);
+        assert_eq!(auto_resident_budget_bytes(Some(64 << 30)), 8192 << 20);
+    }
+
+    #[test]
+    fn parse_resident_config_handles_auto_mb_all_off_and_legacy_hot_max() {
+        let avail_16g = Some(16u64 << 30);
+        assert_eq!(
+            parse_resident_config(None, None, None, avail_16g),
+            (ResidentPolicy::BudgetBytes((16 << 30) / 5), usize::MAX)
+        );
+        assert_eq!(
+            parse_resident_config(Some("off"), Some("6144"), None, avail_16g),
+            (ResidentPolicy::Off, 0)
+        );
+        assert_eq!(
+            parse_resident_config(Some("all"), Some("1024"), None, avail_16g),
+            (ResidentPolicy::All, usize::MAX)
+        );
+        assert_eq!(
+            parse_resident_config(None, Some("6144"), None, avail_16g),
+            (ResidentPolicy::BudgetBytes(6144 << 20), usize::MAX)
+        );
+        assert_eq!(
+            parse_resident_config(None, Some("all"), None, avail_16g),
+            (ResidentPolicy::All, usize::MAX)
+        );
+        assert_eq!(
+            parse_resident_config(None, Some("0"), None, avail_16g),
+            (ResidentPolicy::Off, 0)
+        );
+        assert_eq!(
+            parse_resident_config(None, None, Some("4096"), avail_16g),
+            (ResidentPolicy::All, 4096)
+        );
+        assert_eq!(
+            parse_resident_config(None, None, Some("0"), avail_16g),
+            (ResidentPolicy::Off, 0)
+        );
     }
 }

@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -307,7 +307,17 @@ fn write_records<'a>(
 }
 
 fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+    let mut buffers = Vec::with_capacity(shaders.len());
+    for shader in shaders {
+        let Some(bytes) = shader.container_bytes() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("shader container {} missing before catalog flush", shader.hash),
+            ));
+        };
+        buffers.push(bytes);
+    }
+    append(path, whole, SHADERS_TAG, buffers.iter().map(|b| b.as_ref()))
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -425,15 +435,27 @@ fn save_to(
             return Some(Err(error));
         }
     };
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
+    let (new_shaders, already_saved): (Vec<_>, Vec<_>) =
+        fresh_shaders.into_iter().partition(|s| !disk.shaders.contains(&s.hash));
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let new_hots: Vec<_> = fresh_hots.into_iter().filter(|key| !disk.hots.contains(key)).collect();
+    let can_release = super::blobs::dir().is_some_and(|d| d.as_path() == dir);
+    if can_release {
+        for s in &already_saved {
+            s.mark_saved_to_catalog();
+        }
+    }
     if !new_shaders.is_empty() {
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
                 disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
+                if can_release {
+                    for s in &new_shaders {
+                        s.mark_saved_to_catalog();
+                    }
+                }
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads, new_hots);
@@ -541,13 +563,122 @@ pub(crate) fn container_bytes() -> Vec<u8> {
     super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
 }
 
+/// On-disk byte-offset index of containers stored inside [`SHADERS_FILE`] so
+/// released shader containers can still be reloaded for late `quad_translated`
+/// or diagnostics queries without retaining raw bytecode in RAM.
+#[derive(Default)]
+struct ShaderOffsetIndex {
+    dir: Option<PathBuf>,
+    entries: HashMap<String, (u64, u32)>,
+    scanned: u64,
+}
+
+static SHADER_OFFSET_INDEX: Mutex<Option<ShaderOffsetIndex>> = Mutex::new(None);
+
+fn scan_shader_offsets(path: &Path, idx: &mut ShaderOffsetIndex) -> io::Result<()> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let file_len = file.metadata()?.len();
+    if idx.scanned == 0 {
+        let mut tag = [0; SHADERS_TAG.len()];
+        if !read_complete(&mut file, &mut tag)? || &tag != SHADERS_TAG {
+            return Ok(());
+        }
+        idx.scanned = SHADERS_TAG.len() as u64;
+    } else if file_len <= idx.scanned {
+        return Ok(());
+    } else {
+        file.seek(SeekFrom::Start(idx.scanned))?;
+    }
+    let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
+    let mut whole = idx.scanned;
+    let mut length = [0; 4];
+    while read_complete(&mut reader, &mut length)? {
+        let len = u32::from_le_bytes(length);
+        let payload_offset = whole + 4;
+        let mut left = len as usize;
+        let mut hash = blake3::Hasher::new();
+        while left > 0 {
+            let bytes = reader.fill_buf()?;
+            let count = left.min(bytes.len());
+            if count == 0 {
+                idx.scanned = whole;
+                return Ok(());
+            }
+            hash.update(&bytes[..count]);
+            reader.consume(count);
+            left -= count;
+        }
+        idx.entries
+            .insert(hash.finalize().to_hex()[..16].to_owned(), (payload_offset, len));
+        whole = payload_offset + u64::from(len);
+    }
+    idx.scanned = whole;
+    Ok(())
+}
+
+pub(crate) fn load_shader_container(short_hash: &str) -> Option<Vec<u8>> {
+    let dir = super::blobs::dir()?;
+    load_shader_container_from(dir, short_hash)
+}
+
+pub(crate) fn load_shader_container_from(dir: &Path, short_hash: &str) -> Option<Vec<u8>> {
+    let (offset, len) = {
+        let mut guard = SHADER_OFFSET_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = guard.get_or_insert_with(ShaderOffsetIndex::default);
+        if idx.dir.as_deref() != Some(dir) {
+            idx.dir = Some(dir.to_path_buf());
+            idx.entries.clear();
+            idx.scanned = 0;
+        }
+        if let Some(&loc) = idx.entries.get(short_hash) {
+            loc
+        } else {
+            let _ = scan_shader_offsets(&dir.join(SHADERS_FILE), idx);
+            *idx.entries.get(short_hash)?
+        }
+    };
+    let mut file = File::open(dir.join(SHADERS_FILE)).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
 pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
 
 impl<'a> ListedShaders<'a> {
+    #[allow(dead_code)]
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self::new_indexed(None, bytes)
+    }
+
+    pub(crate) fn new_indexed(dir: Option<&Path>, bytes: &'a [u8]) -> Self {
         let mut entries = HashMap::new();
+        if let Some(dir) = dir
+            && bytes.starts_with(SHADERS_TAG)
+        {
+            let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
+            let mut offset = SHADERS_TAG.len() as u64;
+            let mut offsets = HashMap::new();
+            while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+                let len = container.len() as u32;
+                let payload_offset = offset + 4;
+                let full = blake3::hash(container);
+                let short = full.to_hex()[..16].to_owned();
+                offsets.insert(short.clone(), (payload_offset, len));
+                entries.insert(short, (full, container, None));
+                offset = payload_offset + u64::from(len);
+            }
+            let mut guard = SHADER_OFFSET_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(ShaderOffsetIndex { dir: Some(dir.to_path_buf()), entries: offsets, scanned: offset });
+            return Self(entries);
+        }
         visit_shaders(bytes, |full, container| {
             entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
         });
@@ -556,7 +687,7 @@ impl<'a> ListedShaders<'a> {
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
         let (full, bytes, held) = self.0.get_mut(short)?;
-        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+        Some(held.get_or_insert_with(|| super::shader_hashed_saved(stage, bytes, *full)).clone())
     }
 }
 
@@ -845,6 +976,29 @@ mod tests {
         }
         assert_eq!(flush_hot_to(dir, &mut disk, &noted).unwrap().unwrap(), 1);
         assert_eq!(read_hots_ordered_with_whole(dir).0, vec!["k_first", "k_second", "k_third", "k_fourth", "k_fifth"]);
+    }
+
+    #[test]
+    fn saved_shader_releases_raw_container_and_reloads_from_disk() {
+        let scratch = registration_tests::TestDir::new();
+        let dir = scratch.0.as_path();
+        let payload = vec![0x5a; 4096];
+        let shader = super::super::shader("pixel", &payload);
+        let noted = Mutex::new(Some(Noted::default()));
+        let mut disk = None;
+        let mut record = Record::new(false);
+        record.shader(&shader);
+        let key = super::super::make::key_of(std::iter::once((shader.stage, shader.hash.as_str())), None);
+        noted.lock().unwrap().as_mut().unwrap().note(&key, &record, std::slice::from_ref(&shader));
+        assert_eq!(save_to(dir, &mut disk, &noted, append_shaders).unwrap().unwrap(), (1, 1));
+
+        // Simulate completed translation, then catalog persistence release.
+        let _ = shader.translated.set(None);
+        shader.mark_saved_to_catalog();
+        assert!(shader.container.lock().unwrap().is_none());
+        assert_eq!(shader.container_len(), payload.len());
+        let reloaded = load_shader_container_from(dir, &shader.hash).unwrap();
+        assert_eq!(reloaded, payload);
     }
 
     #[test]
