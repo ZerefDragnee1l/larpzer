@@ -2634,7 +2634,6 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     // The staged views' entries of every view written of the range end,
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
-    crate::resource::release_placed(start, end);
     with_registry(|r| {
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
         for a in &gone {

@@ -180,17 +180,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             },
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let mut made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    if made.is_err() {
-        let mut fallback = desc;
-        fallback.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
-        heap = None;
-        made = unsafe { device.CreateHeap(&fallback, &mut heap) };
-    }
+    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];

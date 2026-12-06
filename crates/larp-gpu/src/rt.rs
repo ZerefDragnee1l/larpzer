@@ -1180,17 +1180,11 @@ fn ended(at: u64, gone: Option<Structure>) {
         if let Some(old) = s.built.remove(&at) {
             retired.push(old);
         }
-        for (&h, (title, now)) in &mut s.by_handle {
-            if *title == at {
-                if let Some(old) = now.take() {
-                    retired.push(old);
-                }
+        for (&h, &(title, _)) in &s.by_handle {
+            if title == at {
                 handles.push(h);
             }
         }
-    }
-    for old in retired {
-        crate::host::retire(old);
     }
     if !handles.is_empty() {
         let stale: Vec<u64> = handles
@@ -1201,11 +1195,16 @@ fn ended(at: u64, gone: Option<Structure>) {
             && let Some(s) = heap_slots().as_mut()
         {
             for h in stale {
-                if s.by_handle.get(&h).is_some_and(|(t, now)| *t == at && now.is_none()) {
-                    s.by_handle.remove(&h);
+                if s.by_handle.get(&h).is_some_and(|(t, _)| *t == at)
+                    && let Some((_, Some(old))) = s.by_handle.remove(&h)
+                {
+                    retired.push(old);
                 }
             }
         }
+    }
+    for old in retired {
+        crate::host::retire(old);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -2415,7 +2414,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             from_range.clone()
         } else {
             from_range.as_ref().and_then(|f| {
-                let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+                let own = m
+                    .get(&dest)
+                    .filter(|s| s.top == top && fits(s))
+                    .and_then(|s| s.range.as_ref())
+                    .filter(|r| Arc::strong_count(r) == 1)
+                    .cloned();
                 own.or_else(|| allocate(f.len, f.triangles, f.array))
             })
         };

@@ -3083,16 +3083,39 @@ pub(crate) fn release_placed(start: u64, end: u64) {
     if start >= end {
         return;
     }
-    let removed: Vec<usize> = {
-        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let candidates: Vec<(u64, [u32; 14])> = {
+        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
             return;
         }
-        let keys: Vec<(u64, [u32; 14])> = map
-            .range((start, [0; 14])..=(end.saturating_sub(1), [u32::MAX; 14]))
+        map.range((start, [0; 14])..=(end.saturating_sub(1), [u32::MAX; 14]))
             .map(|(&k, _)| k)
-            .collect();
-        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let mut stale_keys: Vec<(u64, [u32; 14])> = Vec::new();
+    let mut last_addr: Option<(u64, bool)> = None;
+    for key in candidates {
+        let is_free = match last_addr {
+            Some((addr, free)) if addr == key.0 => free,
+            _ => {
+                let free = object_at(key.0).is_none();
+                last_addr = Some((key.0, free));
+                free
+            }
+        };
+        if is_free {
+            stale_keys.push(key);
+        }
+    }
+    if stale_keys.is_empty() {
+        return;
+    }
+    let removed: Vec<usize> = {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        stale_keys.into_iter().filter_map(|k| map.remove(&k)).collect()
     };
     if !removed.is_empty() {
         crate::descriptor::stage::changed(start, end);
