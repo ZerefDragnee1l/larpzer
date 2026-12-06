@@ -1,0 +1,7 @@
+# Default repository owner for all paths.
+# As trusted subsystem reviewers accept invites, add their handles beside their paths below.
+* @gamingwithhomie
+/.github/ @gamingwithhomie
+/crates/larp-gpu/src/pipeline/blobs.rs @gamingwithhomie
+/docs/ @gamingwithhomie @vanya890
+/locales/ @gamingwithhomie @vanya890

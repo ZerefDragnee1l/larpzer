@@ -306,3 +306,13 @@ fn queue_budget_applies_backpressure_and_allows_single_oversized_entry() {
     assert!(acquired.load(Ordering::Acquire));
     assert_eq!(*budget.used.lock().unwrap(), 0);
 }
+
+#[test]
+fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
+    assert!(blobs_switch(None));
+    assert!(blobs_switch(Some("1")));
+    assert!(blobs_switch(Some("")));
+    assert!(!blobs_switch(Some("0")));
+    assert!(!blobs_switch(Some(" 0 ")));
+    assert!(!blobs_switch(Some("OFF")));
+}
