@@ -342,3 +342,76 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
 }
+
+#[test]
+fn writer_count_bounds_and_backpressure_wait() {
+    assert_eq!(writer_count(1), 2);
+    assert_eq!(writer_count(4), 2);
+    assert_eq!(writer_count(8), 2);
+    assert_eq!(writer_count(12), 3);
+    assert_eq!(writer_count(16), 4);
+    assert_eq!(writer_count(32), 4);
+
+    let budget = Arc::new(QueueBudget::new(1024));
+    assert!(budget.try_acquire(900));
+    let releaser = Arc::clone(&budget);
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        releaser.release(900);
+    });
+    assert!(budget.acquire_or_wait(600, true));
+    handle.join().unwrap();
+    budget.release(600);
+}
+
+#[test]
+fn parallel_writes_and_disk_index_work_without_tmp_leaks() {
+    let scratch = Scratch::new();
+    let store = Arc::new(disk(&scratch.0, A));
+    let entries_dir = store.entries.as_ref().unwrap().clone();
+    let entries: Vec<(String, Vec<u8>)> = (0u8..64)
+        .map(|i| {
+            let name = format!("{i:02x}{:030x}", i as u64 * 0x9e37_79b9_7f4a_7c15);
+            let blob = vec![i.wrapping_mul(31).wrapping_add(7); 64 + usize::from(i) * 17];
+            (name, blob)
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let store = Arc::clone(&store);
+            let entries = &entries;
+            scope.spawn(move || {
+                for (name, blob) in entries.iter().skip(worker % 2) {
+                    keep(&store, name, Arc::from(blob.as_slice()), false);
+                }
+            });
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (name, blob) in &entries {
+        let path = path_of(&entries_dir, name);
+        let expected = [header(blob).as_slice(), blob.as_slice()].concat();
+        loop {
+            if fs::read(&path).is_ok_and(|actual| actual == expected) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let rescanned = disk(&scratch.0, A);
+    for (name, _) in &entries {
+        assert!(rescanned.on_disk(name));
+    }
+
+    // External bucket deletion recovers automatically on write.
+    let bucket = path_of(&entries_dir, PSO).parent().unwrap().to_path_buf();
+    write(&entries_dir, PSO, BLOB_A, false);
+    assert!(bucket.is_dir());
+    fs::remove_dir_all(&bucket).unwrap();
+    write(&entries_dir, PSO, BLOB_B, true);
+    assert_eq!(
+        fs::read(path_of(&entries_dir, PSO)).unwrap(),
+        [header(BLOB_B).as_slice(), BLOB_B].concat()
+    );
+}

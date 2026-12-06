@@ -297,7 +297,7 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.update(graphics.map(GraphicsState::describe).unwrap_or_default().as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -519,10 +519,10 @@ fn auto_resident_budget_bytes(avail_ram: Option<u64>) -> u64 {
 }
 
 /// Resolves resident PSO preloading policy and optional Tier-1 count limit:
-/// - `LARP_PRELOAD_RESIDENT`: `"0"`/`"off"`/`"false"` -> `Off`; `"all"`/`"max"`/`"unlimited"` -> `All`
+/// - `LARP_PRELOAD_RESIDENT`: `"0"`/`"off"`/`"false"` -> `Off`; `"auto"` -> RAM-budgeted; `"all"`/`"max"`/`"unlimited"` -> `All`
 /// - `LARP_PRELOAD_RESIDENT_MB`: `"0"`/`"off"`/`"false"` -> `Off`; `"all"`/`"max"`/`"unlimited"` -> `All`; `<N>` -> `BudgetBytes(N MiB)`
 /// - `LARP_PRELOAD_HOT_MAX` (legacy opt-in): caps Tier-1 hot graphics pipelines (or `Off` if `0`)
-/// - Default: automatic `BudgetBytes` from available physical RAM (`auto_resident_budget_bytes`).
+/// - Default: `Off` (unasked graphics PSOs only warm disk blobs; `LARP_KEEP_DRAWN_PIPELINES` keeps drawn PSOs resident).
 fn parse_resident_config(
     resident_env: Option<&str>,
     resident_mb_env: Option<&str>,
@@ -535,6 +535,7 @@ fn parse_resident_config(
     if let Some(raw) = non_empty(resident_env) {
         match raw.to_ascii_lowercase().as_str() {
             "0" | "off" | "false" => return (ResidentPolicy::Off, 0),
+            "auto" => return (ResidentPolicy::BudgetBytes(auto_resident_budget_bytes(avail_ram)), usize::MAX),
             "all" | "max" | "unlimited" => return (ResidentPolicy::All, usize::MAX),
             _ => {}
         }
@@ -561,7 +562,7 @@ fn parse_resident_config(
             (ResidentPolicy::All, cap)
         };
     }
-    (ResidentPolicy::BudgetBytes(auto_resident_budget_bytes(avail_ram)), usize::MAX)
+    (ResidentPolicy::Off, 0)
 }
 
 /// Set while `prewarm_catalog` runs offline so hot graphics pipelines are
@@ -1213,7 +1214,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 fn listed() {
     let prewarming = PREWARMING.load(Ordering::Relaxed);
     if !prewarming {
-        HOLD.store(true, Ordering::Relaxed);
+        HOLD.store(true, Ordering::Release);
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AVAILABLE.notify_all();
     }
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
@@ -1372,6 +1375,10 @@ pub fn prewarm_catalog(jobs: Option<usize>) -> Result<PrewarmReport, String> {
         }
     }
     PREWARMING.store(true, Ordering::Release);
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AVAILABLE.notify_all();
+    }
     let _guard = PrewarmGuard;
 
     if let Some(n) = jobs {
@@ -1793,20 +1800,28 @@ fn active_queued_limit() -> usize {
     })
 }
 
+/// Whether the title (or headless prewarm) is currently waiting on the pipeline
+/// queue rather than running active gameplay frames.
+pub(super) fn title_waits_on_queue() -> bool {
+    HOLD.load(Ordering::Acquire) || AT_PHASES.load(Ordering::Acquire) || PREWARMING.load(Ordering::Acquire)
+}
+
 fn queued_policy() -> (usize, bool) {
-    if HOLD.load(Ordering::Acquire) || AT_PHASES.load(Ordering::Acquire) {
+    if title_waits_on_queue() {
         (usize::MAX, false)
     } else {
         (active_queued_limit(), IN_WAIT.load(Ordering::Relaxed) > 0)
     }
 }
 
-fn next() -> (Arc<Pending>, bool) {
+fn next(index: usize, steady: usize) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let (max_queued, pause_queued) = queued_policy();
-        if let Some(item) = queue.pop_for_worker(max_queued, pause_queued) {
-            return item;
+        if !parks(index, steady, title_waits_on_queue()) {
+            let (max_queued, pause_queued) = queued_policy();
+            if let Some(item) = queue.pop_for_worker(max_queued, pause_queued) {
+                return item;
+            }
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1895,7 +1910,7 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     cpu_target.min(memory_cap(ram_gib)).max(2)
 }
 
-/// The most workers a PC's memory lets compile at once.
+/// The most workers a PC's memory lets compile at once during gameplay.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     // (A PC sold with n GiB reports a little under it: 31 for 32.)
     match ram_gib {
@@ -1908,18 +1923,31 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
-/// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+/// The most workers a PC's memory lets compile at once while the title is
+/// blocked waiting on the queue (menu hold, world render phases, or prewarm).
+fn hold_memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 6,
+        Some(gb) if gb <= 24 => 8,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
 }
 
-/// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
-fn leaves(index: usize, steady: usize, holding: bool) -> bool {
-    index >= steady && !holding
+/// How many workers make pipelines while the title is held waiting on the
+/// queue ([`title_waits_on_queue`]): one for each logical processor, up to 24
+/// and to [`hold_memory_cap`]. Hold-only workers park during gameplay so they
+/// wake immediately if the title waits on render-phase compilation.
+fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+    logical.clamp(2, 24).min(hold_memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+}
+
+/// Whether worker `index` (a hold-only worker past `steady`) parks on the
+/// queue condition variable while the title is in active gameplay.
+fn parks(index: usize, steady: usize, waiting_on_queue: bool) -> bool {
+    index >= steady && !waiting_on_queue
 }
 
 /// The pipeline workers' stack size, if not the default (2 MiB).
@@ -1953,16 +1981,11 @@ fn workers() -> bool {
             let spawned = builder.spawn(move || {
                     let mut raised: Option<bool> = None;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
                         let asked = Instant::now();
-                        let (p, from_queued) = next();
+                        let (p, from_queued) = next(i, steady);
                         // Below the title's own threads (loading, recording),
-                        // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]).
-                        let raise = raised_now(holding_input(), raise_in_hold());
+                        // but normal while it waits at its menu or render-phase load.
+                        let raise = raised_now(title_waits_on_queue(), raise_in_hold());
                         if raised != Some(raise) {
                             raised = Some(raise);
                             // SAFETY: a plain call on our own thread.
@@ -2011,7 +2034,7 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
     }
 }
 
-const RAISE_IN_HOLD_DEFAULT: bool = false;
+const RAISE_IN_HOLD_DEFAULT: bool = true;
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
 fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
@@ -2300,6 +2323,10 @@ mod tests {
         let avail_16g = Some(16u64 << 30);
         assert_eq!(
             parse_resident_config(None, None, None, avail_16g),
+            (ResidentPolicy::Off, 0)
+        );
+        assert_eq!(
+            parse_resident_config(Some("auto"), None, None, avail_16g),
             (ResidentPolicy::BudgetBytes((16 << 30) / 5), usize::MAX)
         );
         assert_eq!(
@@ -2408,8 +2435,8 @@ mod tests {
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
         assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
+        assert_eq!(hold_workers_for(12, Some(15)), 6);
+        assert_eq!(hold_workers_for(12, Some(23)), 8);
         assert_eq!(hold_workers_for(16, Some(31)), 12);
         assert_eq!(hold_workers_for(32, Some(63)), 16);
         assert_eq!(hold_workers_for(64, Some(255)), 24);
@@ -2417,11 +2444,11 @@ mod tests {
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }
-        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-        assert!(!leaves(8, 9, false));
-        assert!(!leaves(9, 9, true));
-        assert!(leaves(9, 9, false));
-        assert!(leaves(11, 9, false));
+        // Workers 0..9 stay active; 9..12 park during gameplay and wake during menu/load waits.
+        assert!(!parks(8, 9, false));
+        assert!(!parks(9, 9, true));
+        assert!(parks(9, 9, false));
+        assert!(parks(11, 9, false));
     }
 
     #[test]
