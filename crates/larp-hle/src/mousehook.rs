@@ -411,9 +411,11 @@ mod tests {
 
     #[test]
     fn camera_live_tracks_live_controls_mode_switches() {
-        use crate::modules::gameinput::mouse::{ControlsMode, controls_mode, mnk_enabled, set_controls_mode_live};
+        use crate::modules::gameinput::mouse::{
+            ControlsMode, lock_controls_mode_for_test, mnk_enabled, set_controls_mode_live,
+        };
 
-        let prev = controls_mode();
+        let _guard = lock_controls_mode_for_test();
         set_controls_mode_live(ControlsMode::Pad);
         assert!(!super::camera_live_when(true, mnk_enabled(), false, true, false));
 
@@ -424,7 +426,5 @@ mod tests {
         set_controls_mode_live(ControlsMode::Auto);
         assert!(super::camera_live_when(true, mnk_enabled(), false, true, false));
         assert!(!super::camera_live_when(true, mnk_enabled(), true, true, false));
-
-        set_controls_mode_live(prev);
     }
 }

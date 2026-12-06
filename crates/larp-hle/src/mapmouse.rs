@@ -1070,9 +1070,9 @@ mod tests {
 
     #[test]
     fn live_enabled_follows_controls_mode_switches() {
-        use crate::modules::gameinput::mouse::{ControlsMode, controls_mode, set_controls_mode_live};
+        use crate::modules::gameinput::mouse::{ControlsMode, lock_controls_mode_for_test, set_controls_mode_live};
 
-        let prev = controls_mode();
+        let _guard = lock_controls_mode_for_test();
         set_controls_mode_live(ControlsMode::Pad);
         assert!(!live_enabled());
         set_controls_mode_live(ControlsMode::Mnk);
@@ -1081,14 +1081,13 @@ mod tests {
         assert_eq!(live_enabled(), *ENV_ENABLED);
         set_controls_mode_live(ControlsMode::Pad);
         assert!(!live_enabled());
-        set_controls_mode_live(prev);
     }
 
     #[test]
     fn switching_to_pad_resets_map_mouse_state_and_blocks_ui_sync() {
-        use crate::modules::gameinput::mouse::{ControlsMode, controls_mode, set_controls_mode_live};
+        use crate::modules::gameinput::mouse::{ControlsMode, lock_controls_mode_for_test, set_controls_mode_live};
 
-        let prev = controls_mode();
+        let _guard = lock_controls_mode_for_test();
         set_controls_mode_live(ControlsMode::Mnk);
         {
             let mut ui = lock(&UI);
@@ -1111,6 +1110,5 @@ mod tests {
             assert!(ui.pulses.is_empty());
             *ui = Ui::new();
         }
-        set_controls_mode_live(prev);
     }
 }
