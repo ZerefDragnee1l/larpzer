@@ -384,9 +384,18 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
     let shown = first > 0 && first < mips;
     let held = if shown && (layout.bytes_from(first) < layout.size || handle) { first } else { 0 };
     let block = layout.desc.block.max(1);
-    let top = |n: u32| (n >> held).max(1);
-    let unaligned = block > 1 && (top(layout.desc.width) % block != 0 || top(layout.desc.height) % block != 0);
-    let base = if held > 0 && unaligned && !unaligned_blocks() { 0 } else { held };
+    let base = if held > 0 && block > 1 && !unaligned_blocks() {
+        (0..=held)
+            .rev()
+            .find(|&m| {
+                let w = (layout.desc.width >> m).max(1);
+                let h = (layout.desc.height >> m).max(1);
+                w % block == 0 && h % block == 0
+            })
+            .unwrap_or(0)
+    } else {
+        held
+    };
     let size = layout.bytes_from(held);
     let (size, runs) = (size as usize, vec![(0, size)]);
     let len = crate::resource::placed_bytes_from(key, first).unwrap_or(size as u64);
@@ -2614,6 +2623,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     // The staged views' entries of every view written of the range end,
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
+    crate::resource::release_placed(start, end);
     with_registry(|r| {
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
         for a in &gone {

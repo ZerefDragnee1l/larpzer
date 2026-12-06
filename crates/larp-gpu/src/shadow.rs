@@ -1472,6 +1472,21 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    if LOOSE.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    if let Some(f) = crate::cardmem::figures()
+        && f.budget > 0
+    {
+        let threshold_80 = f.budget / 10 * 8;
+        let threshold_90 = f.budget / 10 * 9;
+        if f.used >= threshold_90 || f.used > f.target() {
+            idle_ms = idle_ms.min(250);
+        } else if f.used >= threshold_80 {
+            idle_ms = idle_ms.min(500);
+        }
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -1479,7 +1494,6 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {

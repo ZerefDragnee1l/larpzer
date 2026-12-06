@@ -752,6 +752,12 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::memory::sweep_idle();
+    crate::poolheap::reclaim_stale();
+    crate::rt::prune_live();
+    crate::pieces::sweep_idle();
+    crate::resource::sweep_placed();
+    trim_spare();
     crate::shadow::let_go_idle();
 }
 
@@ -1112,6 +1118,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    crate::rt::prune_live();
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -2884,7 +2891,9 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
-const SPARE_MOST: u64 = 128 << 20;
+const SPARE_MOST: u64 = 32 << 20;
+/// The most bytes of chunks retained across periodic sweeps when VRAM is under target.
+const SPARE_SWEEP_MOST: u64 = 8 << 20;
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -3009,6 +3018,30 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         }
     }
     // Freed outside the lock.
+    drop(freed);
+}
+
+/// Drops excess idle scratch chunks from [`SPARE`] during periodic sweeps,
+/// keeping up to [`SPARE_SWEEP_MOST`] (or 0 when card VRAM exceeds target).
+fn trim_spare() {
+    let target = if crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
+        0
+    } else {
+        SPARE_SWEEP_MOST
+    };
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.bytes > target && !spare.kept.is_empty() {
+            let (chunk, size) = spare.kept.remove(0);
+            spare.bytes -= size;
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+            freed.push(chunk);
+        }
+    }
     drop(freed);
 }
 

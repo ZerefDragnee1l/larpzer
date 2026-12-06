@@ -978,7 +978,7 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     if len != 8 {
         return false;
     }
-    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
+    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(from as u64)) else {
         return false;
     };
     l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);
@@ -1052,6 +1052,29 @@ static TABLES: AtomicU64 = AtomicU64::new(0);
 
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
+/// Lock-free mirror of [`LIVE`]'s `BOTTOMS` generation (0 when empty).
+static LIVE_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Drops the cached [`LIVE`] bottom-level snapshot once unloaded/modified
+/// bottom levels invalidate it (`BOTTOMS` advances) and GPU submissions finish.
+pub(crate) fn prune_live() {
+    let made_at = LIVE_AT.load(Ordering::Relaxed);
+    if made_at == 0 || made_at == BOTTOMS.load(Ordering::Relaxed) {
+        return;
+    }
+    let stale = {
+        let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.as_ref().is_some_and(|(at, _)| *at != BOTTOMS.load(Ordering::Relaxed)) {
+            LIVE_AT.store(0, Ordering::Relaxed);
+            kept.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, live)) = stale {
+        crate::host::retire(live);
+    }
+}
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
@@ -1091,6 +1114,7 @@ fn live() -> Arc<Live> {
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));
+    LIVE_AT.store(at, Ordering::Relaxed);
     live
 }
 
@@ -1148,9 +1172,40 @@ fn end_at(at: u64) {
 /// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
-    // The heap slots that show it keep it until the title writes them again.
-    if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
+    // The heap slots that showed it unlink `Shown` immediately so freed TLAS
+    // buffers and bottom-level holds drop instead of leaking in `by_handle`.
+    let mut retired: Vec<Shown> = Vec::new();
+    let mut handles: Vec<u64> = Vec::new();
+    if let Some(s) = heap_slots().as_mut() {
+        if let Some(old) = s.built.remove(&at) {
+            retired.push(old);
+        }
+        for (&h, (title, now)) in &mut s.by_handle {
+            if *title == at {
+                if let Some(old) = now.take() {
+                    retired.push(old);
+                }
+                handles.push(h);
+            }
+        }
+    }
+    for old in retired {
         crate::host::retire(old);
+    }
+    if !handles.is_empty() {
+        let stale: Vec<u64> = handles
+            .into_iter()
+            .filter(|&h| crate::descriptor::structure_view_at(h) != Some(at))
+            .collect();
+        if !stale.is_empty()
+            && let Some(s) = heap_slots().as_mut()
+        {
+            for h in stale {
+                if s.by_handle.get(&h).is_some_and(|(t, now)| *t == at && now.is_none()) {
+                    s.by_handle.remove(&h);
+                }
+            }
+        }
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -2350,13 +2405,20 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (resource, gpu) = (block, dest);
+        // Compacted immutable BLAS copies share the source's immutable `Arc<Range>`
+        // positions directly instead of allocating and copying a duplicate range.
+        let shared_immutable = compact.is_some() && !top && !from.updatable;
         // The copy's positions: the destination's own range again where it holds them, else a
         // new one.
         let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
-        let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-            own.or_else(|| allocate(f.len, f.triangles, f.array))
-        });
+        let range = if shared_immutable {
+            from_range.clone()
+        } else {
+            from_range.as_ref().and_then(|f| {
+                let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+                own.or_else(|| allocate(f.len, f.triangles, f.array))
+            })
+        };
         if top && from_range.is_some() && range.is_none() {
             // No room for the instance array: no host structure.
             gone(m, dest);
@@ -2372,7 +2434,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l4.ResourceBarrier(&[uav_barrier()]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
-        if let (Some(f), Some(r)) = (&from_range, &range) {
+        if !shared_immutable
+            && let (Some(f), Some(r)) = (&from_range, &range)
+        {
             let copies = &ready.copies;
             copies.copy.bind(l);
             let quads = (f.len / 16) as u32;
@@ -3275,8 +3339,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 let own = m
                     .get(&job.dest)
                     .filter(|s| s.gpu == gpu)
-                    .and_then(|s| s.range.clone())
-                    .filter(|r| r.len >= len);
+                    .and_then(|s| s.range.as_ref())
+                    .filter(|r| r.len >= len && (updating || Arc::strong_count(r) == 1))
+                    .cloned();
                 let range = if triangles == 0 {
                     None
                 } else if let Some(own) = own {
