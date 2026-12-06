@@ -275,8 +275,10 @@ fn load_and_init() -> Result<(), String> {
     let loaded = load(&path)?;
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
-    let dir_wide = wide(&dir);
-    let paths = [dir_wide.as_ptr()];
+    let dlss_dir = crate::dlss::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
+    let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
+    let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
+    let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
     let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
     let log_wide = log_dir.as_deref().map(wide);
     let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
@@ -285,7 +287,7 @@ fn load_and_init() -> Result<(), String> {
         show_console: false,
         log_level: if log_dir.is_some() { abi::LOG_VERBOSE } else { abi::LOG_DEFAULT },
         paths_to_plugins: paths.as_ptr(),
-        num_paths_to_plugins: 1,
+        num_paths_to_plugins: paths.len() as u32,
         path_to_logs_and_data: log_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
         allocate_callback: std::ptr::null(),
         release_callback: std::ptr::null(),
@@ -407,6 +409,39 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
 fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+/// Plugin and NGX feature search folders passed to `slInit`: Streamline's own
+/// folder always comes first (so Streamline loads its plugins from there),
+/// followed by the DLSS model folder (`LARP_DLSS_PATH` / `<exe>\dlss`) when
+/// distinct. Streamline's `sl.common` forwards all `paths_to_plugins` entries
+/// to `NVSDK_NGX_FeatureCommonInfo::PathListInfo` on `slSetD3DDevice`, so
+/// omitting the DLSS folder causes larp's subsequent NGX DLSS Super Resolution
+/// init to fail with `0xBAD00004` (`FeatureNotFound`) unless `nvngx_dlss.dll`
+/// is duplicated into `<exe>\streamline` (issue #1080).
+fn plugin_search_paths(streamline_dir: &Path, dlss_dir: Option<&Path>) -> Vec<PathBuf> {
+    let primary = std::path::absolute(streamline_dir).unwrap_or_else(|_| streamline_dir.to_path_buf());
+    let mut dirs = vec![primary.clone()];
+    if let Some(dlss) = dlss_dir {
+        let secondary = std::path::absolute(dlss).unwrap_or_else(|_| dlss.to_path_buf());
+        if !same_path(&primary, &secondary) {
+            dirs.push(secondary);
+        }
+    }
+    dirs
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
 }
 
 /// The interposer is NVIDIA's, by its Authenticode signature.
@@ -971,4 +1006,27 @@ pub(crate) fn line(frames: f64) {
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_search_paths_includes_distinct_dlss_folder_second() {
+        let sl = Path::new(r"C:\Larp\bin\streamline");
+        let dlss = Path::new(r"C:\Larp\bin\dlss");
+        let paths = plugin_search_paths(sl, Some(dlss));
+        assert_eq!(paths.len(), 2);
+        assert!(same_path(&paths[0], sl));
+        assert!(same_path(&paths[1], dlss));
+    }
+
+    #[test]
+    fn plugin_search_paths_deduplicates_same_folder_and_omits_none() {
+        let sl = Path::new(r"C:\Larp\bin\streamline");
+        let sl_variant = Path::new(r"c:/larp/bin/streamline/");
+        assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
+        assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
 }
