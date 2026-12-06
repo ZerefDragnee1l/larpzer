@@ -2462,11 +2462,14 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             _ => return false,
         }
     };
+    // D3D12 buffer SRV/UAV range (FirstElement + NumElements) * element is
+    // capped at 0xFFFF_FFC0 bytes (~4 GiB, 0x3FFF_FFF0 raw dwords) regardless
+    // of whether ID3D12Device15 byte views are active.
     count > 0
         && first
             .checked_add(u64::from(count))
             .and_then(|end| end.checked_mul(element))
-            .is_some_and(|end| end <= width)
+            .is_some_and(|end| end <= width && end <= 0xFFFF_FFC0)
 }
 
 /// How many of `count` elements of `element` bytes from `first` on lie in

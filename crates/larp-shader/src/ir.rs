@@ -1092,6 +1092,41 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                     for (e, r) in empty.iter_mut().zip(&inst.reads) {
                         *e = facts.0.contains(&r.1);
                     }
+                } else if matches!(name, "s_mov_b32" | "s_mov_b64")
+                    && let Fields::Sop { src, .. } = &inst.fields
+                    && matches!(src.first(), Some(Operand::Const(128) | Operand::Literal(0)))
+                {
+                    for (e, w) in empty.iter_mut().zip(&inst.writes) {
+                        *e = matches!(w.0, Reg::S(_));
+                    }
+                } else if matches!(
+                    name,
+                    "s_and_b32" | "s_and_b64" | "s_andn2_b32" | "s_andn2_b64" | "s_andn1_b32" | "s_andn1_b64"
+                ) && let Fields::Sop { src, .. } = &inst.fields
+                {
+                    let op_zero = |op: &Operand| -> bool {
+                        match *op {
+                            Operand::Const(128) | Operand::Literal(0) => true,
+                            Operand::Scalar { code: 125, .. } => true,
+                            Operand::Scalar { code, dwords } => (0..dwords)
+                                .all(|k| inst.read(Reg::S(code + k)).is_some_and(|v| facts.0.contains(&v))),
+                            _ => false,
+                        }
+                    };
+                    let z0 = src.first().is_some_and(op_zero);
+                    let z1 = src.get(1).is_some_and(op_zero);
+                    let dst_zero = match name {
+                        "s_and_b32" | "s_and_b64" => z0 || z1,
+                        "s_andn2_b32" | "s_andn2_b64" => z0,
+                        "s_andn1_b32" | "s_andn1_b64" => z1,
+                        _ => false,
+                    };
+                    if dst_zero {
+                        for (e, w) in empty.iter_mut().zip(&inst.writes) {
+                            *e = matches!(w.0, Reg::S(_));
+                        }
+                        scc = Some(false);
+                    }
                 } else if none && name.contains("saveexec") {
                     let narrows = name.starts_with("s_and_saveexec") || name.starts_with("s_andn1_saveexec");
                     for (e, w) in empty.iter_mut().zip(&inst.writes) {

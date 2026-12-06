@@ -75,7 +75,20 @@ struct Waiting {
     stamp: u64,
 }
 
-static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+struct Queue {
+    entries: VecDeque<Waiting>,
+    /// Index of the first entry with `stamp == 0` (`entries[..unstamped]` are
+    /// all stamped).
+    unstamped: usize,
+}
+
+impl Queue {
+    const fn new() -> Self {
+        Self { entries: VecDeque::new(), unstamped: 0 }
+    }
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -129,13 +142,18 @@ pub fn defer(slot: u64) {
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
-    let frame = crate::frame::current();
-    {
+    let push = PUSH.load(Relaxed);
+    let (ready, over) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Waiting { slot, frame, stamp: 0 });
-        MOST.fetch_max(q.len() as u64, Relaxed);
-    }
-    send();
+        let frame = crate::frame::current();
+        q.entries.push_back(Waiting { slot, frame, stamp: 0 });
+        MOST.fetch_max(q.entries.len() as u64, Relaxed);
+        if push == 0 {
+            return;
+        }
+        drain_locked(&mut q, frame)
+    };
+    finish_send(push, ready, over);
 }
 
 /// Pushes the slots whose wait is over (module comment), each after the
@@ -147,42 +165,52 @@ pub(crate) fn send() {
     if push == 0 {
         return;
     }
-    let frame = crate::frame::current();
-    let (started, finished) = (crate::host::started(), crate::host::finished());
-    let mut ready = Vec::new();
-    let mut early = 0u64;
-    {
+    let (ready, over) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
+        if q.entries.is_empty() {
             return;
         }
-        // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
+        let frame = crate::frame::current();
+        drain_locked(&mut q, frame)
+    };
+    finish_send(push, ready, over);
+}
+
+fn drain_locked(q: &mut Queue, frame: u64) -> (Vec<u64>, bool) {
+    let (started, finished) = (crate::host::started(), crate::host::finished());
+    let stamp = started.max(1);
+    let mut stamped = 0usize;
+    // Oldest first, so the frames and the stamps rise along the queue.
+    for w in q.entries.range_mut(q.unstamped..) {
+        if frame < w.frame + FRAMES {
+            break;
         }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
-                break;
-            }
-            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
-            ready.push(w.slot);
-            q.pop_front();
-        }
+        w.stamp = stamp;
+        stamped += 1;
     }
-    if early > 0 {
-        FRAME[EARLY].fetch_add(early, Relaxed);
+    q.unstamped += stamped;
+    let mut ready = Vec::new();
+    // Never force-recycle entries whose GPU submission (`stamp > finished`)
+    // may still be in flight, even when waiting entries exceed `LIMIT`.
+    while let Some(w) = q.entries.front() {
+        if w.stamp == 0 || finished < w.stamp {
+            break;
+        }
+        FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
+        ready.push(w.slot);
+        q.entries.pop_front();
+        q.unstamped = q.unstamped.saturating_sub(1);
+    }
+    let over = q.entries.len() > LIMIT;
+    (ready, over)
+}
+
+fn finish_send(push: usize, ready: Vec<u64>, over: bool) {
+    if over {
+        let _ = FRAME[EARLY].load(Relaxed);
         if EARLY_SAID.swap(1, Relaxed) == 0 {
             tracing::warn!(
-                "freed view slots: more than {LIMIT} wait to go back to the title's pool; the oldest go back before \
-                 their lists have finished (said once; counted in the periodic line)"
+                "freed view slots: more than {LIMIT} waiting on in-flight GPU work; holding until finished (said once)"
             );
         }
     }
@@ -267,7 +295,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \

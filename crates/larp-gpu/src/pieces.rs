@@ -229,6 +229,8 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// Submission number that took an upload copy for this piece (0 if none).
+    copy_sub: u64,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -288,6 +290,8 @@ struct State {
     taken: Vec<bool>,
     /// By address.
     pieces: BTreeMap<u64, Piece>,
+    /// Piece `id` -> address for stamping upload copies on `take`.
+    by_id: crate::host::FastMap<u64, u64>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
     /// system ranges may meet each other's).
     by_system: crate::host::FastMap<usize, Vec<u64>>,
@@ -517,6 +521,14 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
+        self.by_id.remove(&p.id);
+        // Drop any pending unsubmitted uploads for this piece before resting/unmapping.
+        let before = self.copies.len();
+        self.copies.retain(|c| c.piece_id != p.id);
+        if self.copies.len() != before {
+            self.bytes = self.copies.iter().map(|c| c.len).sum();
+            HAS_COPIES.store(!self.copies.is_empty(), Ordering::Release);
+        }
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -529,10 +541,13 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
+        let mut stamp = crate::host::safe_stamp().max(p.copy_sub);
+        if let Some(back) = self.resting.back() {
+            stamp = stamp.max(back.0);
+        }
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
+        self.resting.push_back((stamp, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
     }
 
@@ -734,6 +749,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                copy_sub: 0,
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -742,6 +758,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
+        s.by_id.insert(id, address);
         s.by_object.insert(object, address);
         (address, id)
     };
@@ -822,6 +839,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         offset,
         at: offset_in + at,
         len: len as u64,
+        piece_id: id,
     });
     HAS_COPIES.store(true, Ordering::Release);
 }
@@ -854,7 +872,7 @@ fn release_room(len: u64) {
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+pub(crate) fn take(number: u64) -> Vec<crate::host::CopyUp> {
     if !HAS_COPIES.load(Ordering::Acquire)
         && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
     {
@@ -867,6 +885,13 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     HAS_COPIES.store(false, Ordering::Release);
     let had = s.bytes;
     s.bytes = 0;
+    for c in &copies {
+        if let Some(&addr) = (c.piece_id != 0).then(|| s.by_id.get(&c.piece_id)).flatten()
+            && let Some(p) = s.pieces.get_mut(&addr)
+        {
+            p.copy_sub = p.copy_sub.max(number);
+        }
+    }
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);

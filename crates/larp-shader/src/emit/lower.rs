@@ -487,6 +487,15 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    /// Whether the lowered shader can emit a threadgroup barrier (`MEETING_MODE` / `s_barrier`).
+    has_group_barrier: bool,
+    /// Loop headers with `LaneExit::Jump` back-edges that exit cleanly via steered loop branches
+    /// instead of `abort_block() -> Term::Ret` when `has_group_barrier` is true.
+    jump_loop_exits: HashSet<usize>,
+    /// Natural loop bodies and intra-loop exit-reachability maps `(header, in_loop, reaches_exit)`.
+    steered_loops: Vec<(usize, Vec<bool>, Vec<bool>)>,
+    /// Blocks whose `LaneExit::Branch` condition may be steered on `LOOP_LIMIT`.
+    steered_branches: HashSet<usize>,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -2826,6 +2835,10 @@ impl<'a> Lower<'a> {
             round16: round16(p),
             mode16: Some(0),
             ray_queries: HashMap::new(),
+            has_group_barrier: false,
+            jump_loop_exits: HashSet::new(),
+            steered_loops: Vec::new(),
+            steered_branches: HashSet::new(),
         }
     }
 
@@ -3434,6 +3447,10 @@ impl<'a> Lower<'a> {
                 }
             }
             self.ways = crate::ir::ways(p);
+        }
+        self.detect_group_barriers();
+        if self.has_group_barrier {
+            self.plan_jump_loop_exits(&order);
         }
         self.cur = self.s.entry;
         self.find_sections();
@@ -5183,6 +5200,7 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        self.has_group_barrier = true;
         self.meets.push(self.ir_block(block));
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
@@ -7129,6 +7147,7 @@ impl<'a> Lower<'a> {
         if lds_barrier {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
+            self.has_group_barrier = true;
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
@@ -7171,6 +7190,7 @@ impl<'a> Lower<'a> {
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
                 let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                self.has_group_barrier = true;
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -7293,6 +7313,7 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        self.has_group_barrier = true;
         self.meets.push(self.cur_ir);
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
@@ -14224,6 +14245,148 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Detects upfront whether any reachable block or Wave32 split/exchange mode
+    /// can emit a threadgroup barrier (`MEETING_MODE` or `s_barrier`).
+    fn detect_group_barriers(&mut self) {
+        let p = self.x.p;
+        if (self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local)
+            || self.gone_slot.is_some()
+            || (self.halves.is_some() && self.s.threads.is_some_and(|t| t.iter().product::<u32>() > 32))
+        {
+            self.has_group_barrier = true;
+            return;
+        }
+        if self.split_lds {
+            let meet_kept = self.lds_meet.as_ref().is_some_and(|(_, m)| {
+                m.iter().enumerate().any(|(b, x)| {
+                    self.block[b].is_some()
+                        && ((x.start && !self.lds_left.start.get(b).copied().unwrap_or(false))
+                            || (x.exit && !self.lds_left.exit.get(b).copied().unwrap_or(false)))
+                })
+            });
+            let lds_access_kept = p.blocks.iter().enumerate().any(|(b, blk)| {
+                self.block[b].is_some()
+                    && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
+                    && blk.insts.iter().enumerate().any(|(i, inst)| {
+                        let name = inst.name();
+                        matches!(inst.fields, Fields::Ds { .. })
+                            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+                            && !self.lds_left.reads.contains(&(b, i))
+                    })
+            });
+            if meet_kept || lds_access_kept {
+                self.has_group_barrier = true;
+                return;
+            }
+        }
+        self.has_group_barrier = p.blocks.iter().enumerate().any(|(b, blk)| {
+            self.block[b].is_some()
+                && !self.no_barrier.contains(&b)
+                && blk.insts.iter().any(|inst| matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier")
+        });
+    }
+
+    /// For loops with a `LaneExit::Jump` back-edge when group barriers exist,
+    /// identifies loop exit branches that can steer lanes out cleanly on
+    /// `LOOP_LIMIT` instead of early-returning via `abort_block()`.
+    fn plan_jump_loop_exits(&mut self, order: &[usize]) {
+        let n = self.x.p.blocks.len();
+        let succs = |e: LaneExit| -> [Option<usize>; 2] {
+            match e {
+                LaneExit::Jump(t) => [Some(t), None],
+                LaneExit::Branch { taken, not_taken, .. } => [Some(taken), Some(not_taken)],
+                LaneExit::End | LaneExit::Indirect => [None, None],
+            }
+        };
+        let mut st_preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &b in order {
+            for s in succs(self.x.st.exits[b]).into_iter().flatten() {
+                if self.block[s].is_some() {
+                    st_preds[s].push(b);
+                }
+            }
+        }
+        for &header in order {
+            if !self.counters.contains_key(&header) {
+                continue;
+            }
+            let has_jump_back = st_preds[header]
+                .iter()
+                .any(|&q| self.rpo[header] <= self.rpo[q] && matches!(self.x.st.exits[q], LaneExit::Jump(t) if t == header));
+            if !has_jump_back {
+                continue;
+            }
+            let mut in_loop = vec![false; n];
+            in_loop[header] = true;
+            let mut work: Vec<usize> = st_preds[header]
+                .iter()
+                .copied()
+                .filter(|&q| self.rpo[header] <= self.rpo[q])
+                .collect();
+            while let Some(u) = work.pop() {
+                if !in_loop[u] {
+                    in_loop[u] = true;
+                    work.extend(st_preds[u].iter().copied());
+                }
+            }
+            let mut reaches_exit = vec![false; n];
+            let mut has_exit = false;
+            for &u in order {
+                if !in_loop[u] {
+                    continue;
+                }
+                if succs(self.x.st.exits[u])
+                    .into_iter()
+                    .flatten()
+                    .any(|s| self.block[s].is_some() && !in_loop[s])
+                {
+                    reaches_exit[u] = true;
+                    has_exit = true;
+                }
+            }
+            if !has_exit {
+                continue;
+            }
+            // Propagate exit reachability backward across forward intra-loop edges.
+            loop {
+                let mut changed = false;
+                for &u in order.iter().rev() {
+                    if !in_loop[u] || reaches_exit[u] {
+                        continue;
+                    }
+                    let reaches = succs(self.x.st.exits[u]).into_iter().flatten().any(|s| {
+                        self.block[s].is_some() && in_loop[s] && self.rpo[s] > self.rpo[u] && reaches_exit[s]
+                    });
+                    if reaches {
+                        reaches_exit[u] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if !reaches_exit[header] {
+                continue;
+            }
+            self.jump_loop_exits.insert(header);
+            for &u in order {
+                if !in_loop[u] {
+                    continue;
+                }
+                if let LaneExit::Branch { taken, not_taken, .. } = self.x.st.exits[u] {
+                    let can_exit = |to: usize| {
+                        self.block[to].is_some() && (!in_loop[to] || (self.rpo[to] > self.rpo[u] && reaches_exit[to]))
+                    };
+                    if can_exit(taken) != can_exit(not_taken) {
+                        self.steered_branches.insert(u);
+                    }
+                }
+            }
+            self.steered_loops.push((header, in_loop, reaches_exit));
+        }
+    }
+
     fn exit(&mut self, b: usize) -> Result<(), Stop> {
         let offset = self.x.p.blocks[b]
             .insts
@@ -14231,9 +14394,19 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if self.has_group_barrier && self.jump_loop_exits.contains(&t) {
+                    let (next, limit) = self.advance_iteration(t);
+                    if super::loop_report() {
+                        let stop = self.s.m.cmp(self.cur, pred::IUGE, next, limit);
+                        self.emit_loop_report(t, stop);
+                    }
+                    self.counters.get_mut(&t).expect("header").1.push((next, self.cur));
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -14328,12 +14501,43 @@ impl<'a> Lower<'a> {
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
+                // When a group barrier is present, steer lanes inside `LaneExit::Jump` loops
+                // cleanly out of the loop's natural exits once the header counter hits the limit.
+                let mut cond = cond;
+                if self.has_group_barrier {
+                    for &(header, ref in_loop, ref reaches_exit) in &self.steered_loops {
+                        if !in_loop[b] {
+                            continue;
+                        }
+                        let can_exit = |to: usize| {
+                            self.block[to].is_some()
+                                && (!in_loop[to] || (self.rpo[to] > self.rpo[b] && reaches_exit[to]))
+                        };
+                        let t_exits = can_exit(taken) && !(back(self, taken) && taken == header);
+                        let f_exits = can_exit(not_taken) && !(back(self, not_taken) && not_taken == header);
+                        if t_exits == f_exits {
+                            continue;
+                        }
+                        let phi = self.counters[&header].0;
+                        let limit = self.s.m.i32(self.effective_loop_limit());
+                        cond = if t_exits {
+                            let stop = self.s.m.cmp(self.cur, pred::IUGE, phi, limit);
+                            self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                        } else {
+                            let ok = self.s.m.cmp(self.cur, pred::IULT, phi, limit);
+                            self.s.m.bin(self.cur, Bin::And, cond, ok)
+                        };
+                    }
+                }
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
                 let cond = if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
-                } else if back(self, not_taken) {
+                } else {
+                    cond
+                };
+                let cond = if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else {
@@ -14384,42 +14588,50 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A back edge to header `to` (a back edge keeps its block, no
-    /// critical-edge block): the count goes up; the result compares it with
-    /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
-    fn count_iteration(&mut self, to: usize, p: u8) -> V {
-        let c = self.cur;
-        let (phi, _) = self.counters[&to];
-        let one = self.s.m.i32(1);
-        let next = self.s.m.bin(c, Bin::Add, phi, one);
+    fn effective_loop_limit(&self) -> u32 {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
         // hung the GPU for seconds a draw until Windows reset it
         // (PS_Textured_Eight).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
+        // Pixel loops use 512 (`1 << 9`) to avoid false aborts causing black
+        // holes/flickering pixel artifacts in longer pixel shader loops.
+        match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 9,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
             named => named,
-        };
-        let limit = self.s.m.i32(limit);
-        let over = self.s.m.cmp(c, p, next, limit);
+        }
+    }
+
+    fn advance_iteration(&mut self, to: usize) -> (V, V) {
+        let c = self.cur;
+        let (phi, _) = self.counters[&to];
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(c, Bin::Add, phi, one);
+        let limit = self.s.m.i32(self.effective_loop_limit());
+        (next, limit)
+    }
+
+    fn emit_loop_report(&mut self, to: usize, stop: V) {
+        let at = self.begin_guarded(Some(stop));
+        let offset = self.x.p.blocks[to].offset as u32;
+        self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
+        self.end_guarded(at, &[]);
+    }
+
+    /// A back edge to header `to` (a back edge keeps its block, no
+    /// critical-edge block): the count goes up; the result compares it with
+    /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
+    fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let (next, limit) = self.advance_iteration(to);
+        let over = self.s.m.cmp(self.cur, p, next, limit);
         if super::loop_report() {
             // The loop report: the lanes the limit stops here say which
             // program and loop, in a block only they run. The back edge
             // then leaves from the block after it (`self.cur`).
-            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
-            let at = self.begin_guarded(Some(stop));
-            let offset = self.x.p.blocks[to].offset as u32;
-            self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
-            self.end_guarded(at, &[]);
+            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(self.cur, pred::IUGE, next, limit) };
+            self.emit_loop_report(to, stop);
         }
         self.counters
             .get_mut(&to)
@@ -14521,6 +14733,7 @@ impl<'a> Lower<'a> {
                     && self.rpo[not_taken] > self.rpo[q]
                     && !st.wide.contains(&q)
                     && !way
+                    && !self.steered_branches.contains(&q)
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));

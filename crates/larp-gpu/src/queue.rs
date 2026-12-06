@@ -322,7 +322,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
+fn drain_held(_all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -340,12 +340,12 @@ fn drain_held(all: bool) {
                 let met = match held.first() {
                     None => break,
                     Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
+                        if crate::fence::value(fence as This) < value =>
                     {
                         break;
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
-                        None if !all => {
+                        None => {
                             at_value = true;
                             break;
                         }
@@ -355,7 +355,7 @@ fn drain_held(all: bool) {
                 };
                 match held.remove(0) {
                     Held::Wait(..) => {}
-                    Held::Value(wait) => {
+                    Held::Value(_wait) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
                         if let Some(after) = met
@@ -363,18 +363,6 @@ fn drain_held(all: bool) {
                         {
                             for (b, a) in behind.iter_mut().zip(after) {
                                 *b = (*b).max(a);
-                            }
-                        }
-                        // Passed at a present without being met: what the
-                        // queue stood at.
-                        if all && met.is_none() {
-                            static SEEN: AtomicU64 = AtomicU64::new(0);
-                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
-                                tracing::warn!(
-                                    queue = format_args!("{q:#x}"),
-                                    ?wait,
-                                    "queues: a wait for a memory value was not met at a present; the queue runs on"
-                                );
                             }
                         }
                     }
@@ -428,16 +416,6 @@ fn drain_held(all: bool) {
                             // They have run: their host lists are used again.
                             if ran {
                                 crate::list::recycle(lists, &order);
-                            }
-                        }
-                        if all {
-                            #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, 1);
-                            static ONCE: AtomicBool = AtomicBool::new(false);
-                            if !ONCE.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(
-                                    "queues: a queue still held a submission at a present; its fence was not reached"
-                                );
                             }
                         }
                     }
@@ -510,12 +488,32 @@ fn release_held_at_present(late: bool) {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    let guard = releasing(Releaser::Present);
+    let mut guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
-    if late {
+    drain_held(false);
+    if !lock(&WAITING).is_empty() && late {
+        drop(guard);
+        crate::host::settle_for_fence();
+        guard = releasing(Releaser::Present);
         drain_held(false);
     }
-    drain_held(true);
+    if !lock(&WAITING).is_empty() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+        while !lock(&WAITING).is_empty() && std::time::Instant::now() < deadline {
+            drop(guard);
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            guard = releasing(Releaser::Present);
+            drain_held(false);
+        }
+    }
+    if !lock(&WAITING).is_empty() {
+        static STOPPED: AtomicU64 = AtomicU64::new(0);
+        if STOPPED.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::warn!(
+                "queues: a wait remained unmet at present; leaving held command lists queued instead of executing out of order"
+            );
+        }
+    }
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);

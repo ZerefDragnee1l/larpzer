@@ -518,7 +518,31 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+const COPIES_RING: usize = 4;
+
+struct CopySlot {
+    copies: Arc<InputCopies>,
+    host_sub: u64,
+    fg_fence: Option<(ID3D12Fence, u64)>,
+}
+
+fn copy_slot_idle(slot: &CopySlot) -> bool {
+    if Arc::strong_count(&slot.copies) != 1 {
+        return false;
+    }
+    if crate::host::finished() < slot.host_sub {
+        return false;
+    }
+    if let Some((fence, value)) = &slot.fg_fence {
+        // SAFETY: our fence object stays alive in `CopySlot`.
+        if unsafe { fence.GetCompletedValue() } < *value {
+            return false;
+        }
+    }
+    true
+}
+
+static COPIES: Mutex<VecDeque<CopySlot>> = Mutex::new(VecDeque::new());
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -582,9 +606,34 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let mut ring = held(&COPIES);
+    let mut i = 0;
+    while i < ring.len() {
+        if ring[i].copies.made_for != [depth_key, vectors_key] && copy_slot_idle(&ring[i]) {
+            let expired = ring.remove(i).unwrap();
+            crate::host::retire(expired.copies);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(pos) = ring
+        .iter()
+        .position(|c| c.copies.made_for == [depth_key, vectors_key] && copy_slot_idle(c))
+    {
+        let mut slot = ring.remove(pos).unwrap();
+        slot.host_sub = crate::host::safe_stamp();
+        slot.fg_fence = None;
+        let out = slot.copies.clone();
+        ring.push_back(slot);
+        return Some(out);
+    }
+    while ring.len() >= COPIES_RING {
+        if let Some(pos) = ring.iter().position(copy_slot_idle) {
+            let expired = ring.remove(pos).unwrap();
+            crate::host::retire(expired.copies);
+        } else {
+            break;
+        }
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -604,8 +653,32 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    ring.push_back(CopySlot {
+        copies: made.clone(),
+        host_sub: crate::host::safe_stamp(),
+        fg_fence: None,
+    });
     Some(made)
+}
+
+fn mark_copies_host(copies: &Arc<InputCopies>, sub: u64) {
+    let mut ring = held(&COPIES);
+    for slot in ring.iter_mut() {
+        if Arc::ptr_eq(&slot.copies, copies) {
+            slot.host_sub = slot.host_sub.max(sub);
+            break;
+        }
+    }
+}
+
+fn mark_copies_fg(copies: &Arc<InputCopies>, fence: &ID3D12Fence, value: u64) {
+    let mut ring = held(&COPIES);
+    for slot in ring.iter_mut() {
+        if Arc::ptr_eq(&slot.copies, copies) {
+            slot.fg_fence = Some((fence.clone(), value));
+            break;
+        }
+    }
 }
 
 /// The title's upscaler dispatch was answered on `list`, the host side of
@@ -680,6 +753,7 @@ pub(crate) fn submitted(lists: &[This]) {
     for &list in lists {
         if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
             let (_, mut inputs) = pending.remove(i);
+            mark_copies_host(&inputs.copies, crate::host::safe_stamp());
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
             inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
@@ -1421,7 +1495,7 @@ fn forget_inputs() {
     held(&PENDING).clear();
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    held(&COPIES).clear();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -1752,6 +1826,9 @@ pub(crate) fn present(
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    if ran {
+        mark_copies_fg(&inputs.copies, &p.fence, p.sent);
+    }
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

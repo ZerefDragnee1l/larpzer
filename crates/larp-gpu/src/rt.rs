@@ -340,10 +340,21 @@ pub(crate) struct Range {
 
 impl Drop for Range {
     fn drop(&mut self) {
-        if let Some(p) = ranges().as_mut() {
-            p.give(self);
-        }
+        let spans = {
+            let mut guard = ranges();
+            guard.as_mut().map(|p| p.give(self)).unwrap_or_default()
+        };
+        drop(spans);
     }
+}
+
+struct RetiredRange {
+    stamp: u64,
+    at: u64,
+    len: u64,
+    triangles: u64,
+    array: bool,
+    span: Option<Span>,
 }
 
 /// Free runs of a range of bytes, taken first fit: offset to length, none touching another. The
@@ -390,6 +401,8 @@ struct Pool {
     /// The pool's buffer where it is reserved.
     sparse: Option<Arc<Sparse>>,
     free: Runs,
+    /// Ranges quarantined until their last host submission completes (`finished()`).
+    retired: std::collections::VecDeque<RetiredRange>,
     used: u64,
     most: u64,
     copies: u64,
@@ -405,6 +418,7 @@ impl Pool {
             size,
             sparse,
             free: Runs::new(size),
+            retired: std::collections::VecDeque::new(),
             used: 0,
             most: 0,
             copies: 0,
@@ -431,18 +445,64 @@ impl Pool {
         Some(Range { at, len, triangles, array, span: None })
     }
 
-    /// `r`'s bytes free again, joined with the free ranges beside them.
-    fn give(&mut self, r: &Range) {
-        self.free.give(r.at, r.len);
-        self.used -= r.len;
-        if r.array {
-            self.arrays -= 1;
-            self.array_bytes -= r.len;
-        } else {
-            self.copies -= 1;
-            self.copy_bytes -= r.len;
-            self.triangles -= r.triangles;
+    /// Returns ranges whose quarantined submission has completed on the GPU,
+    /// returning their sparse spans to be dropped outside the `POOL` lock.
+    fn drain_retired(&mut self) -> Vec<Span> {
+        let finished = crate::host::finished();
+        let mut spans = Vec::new();
+        while let Some(front) = self.retired.front() {
+            if front.stamp > finished {
+                break;
+            }
+            let item = self.retired.pop_front().unwrap();
+            self.free.give(item.at, item.len);
+            self.used -= item.len;
+            if item.array {
+                self.arrays -= 1;
+                self.array_bytes -= item.len;
+            } else {
+                self.copies -= 1;
+                self.copy_bytes -= item.len;
+                self.triangles -= item.triangles;
+            }
+            if let Some(span) = item.span {
+                spans.push(span);
+            }
         }
+        spans
+    }
+
+    /// Quarantines `r`'s bytes (and sparse span) until host GPU submissions finish,
+    /// returning any spans whose quarantine has already expired to drop outside lock.
+    fn give(&mut self, r: &mut Range) -> Vec<Span> {
+        let mut spans = self.drain_retired();
+        let stamp = crate::host::safe_stamp().max(self.retired.back().map_or(0, |x| x.stamp));
+        let span = r.span.take();
+        if stamp <= crate::host::finished() && self.retired.is_empty() {
+            self.free.give(r.at, r.len);
+            self.used -= r.len;
+            if r.array {
+                self.arrays -= 1;
+                self.array_bytes -= r.len;
+            } else {
+                self.copies -= 1;
+                self.copy_bytes -= r.len;
+                self.triangles -= r.triangles;
+            }
+            if let Some(s) = span {
+                spans.push(s);
+            }
+        } else {
+            self.retired.push_back(RetiredRange {
+                stamp,
+                at: r.at,
+                len: r.len,
+                triangles: r.triangles,
+                array: r.array,
+                span,
+            });
+        }
+        spans
     }
 }
 
@@ -459,11 +519,13 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
 /// memory can be had it is refused as with no room.
 fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
-    let (taken, sparse) = {
+    let (taken, sparse, spans) = {
         let mut p = ranges();
         let p = p.as_mut()?;
-        (p.take(len, triangles, array), p.sparse.clone())
+        let spans = p.drain_retired();
+        (p.take(len, triangles, array), p.sparse.clone(), spans)
     };
+    drop(spans);
     // (a range refused here drops, outside the pool's lock, and gives its bytes back)
     let r = taken.and_then(|mut r| {
         if let Some(s) = &sparse {
@@ -1208,8 +1270,34 @@ struct Slab {
     gpu: u64,
     len: u64,
     free: Runs,
-    /// Bytes leased.
+    /// Quarantined sub-ranges waiting on `finished()` before re-lease or slab free.
+    quarantined: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Bytes leased (including quarantined ranges still in flight on the GPU).
     used: u64,
+}
+
+impl Slabs {
+    fn drain_quarantined(&mut self) -> Vec<ID3D12Resource> {
+        let finished = crate::host::finished();
+        let mut emptied = Vec::new();
+        for (&id, b) in &mut self.by_id {
+            while let Some(&(stamp, at, len)) = b.quarantined.front() {
+                if stamp > finished {
+                    break;
+                }
+                b.quarantined.pop_front();
+                b.free.give(at, len);
+                b.used -= len;
+            }
+            if b.used == 0 {
+                emptied.push(id);
+            }
+        }
+        emptied
+            .into_iter()
+            .filter_map(|id| self.by_id.remove(&id).map(|b| b.resource))
+            .collect()
+    }
 }
 
 /// The slabs by the order they were made in, which is the order a range is looked for in: the
@@ -1260,15 +1348,15 @@ impl Lease {
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
     fn take(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
-        let mut s = slabs();
-        let found = if len > SLAB_OWN {
-            None
-        } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
-        };
-        let (id, at) = match found {
-            Some(f) => f,
-            None => {
+        let (lease, retired_slabs) = {
+            let mut s = slabs();
+            let retired_slabs = s.drain_quarantined();
+            let found = if len > SLAB_OWN {
+                None
+            } else {
+                s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+            };
+            let made = found.or_else(|| {
                 let whole = if len > SLAB_OWN { len } else { SLAB };
                 let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
@@ -1278,35 +1366,67 @@ impl Lease {
                 let at = free.take(len)?;
                 let id = s.next;
                 s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
+                s.by_id.insert(
+                    id,
+                    Slab {
+                        resource,
+                        gpu,
+                        len: whole,
+                        free,
+                        quarantined: std::collections::VecDeque::new(),
+                        used: 0,
+                    },
+                );
                 C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
-                (id, at)
-            }
+                Some((id, at))
+            });
+            let lease = made.and_then(|(id, at)| {
+                let b = s.by_id.get_mut(&id)?;
+                b.used += len;
+                let (resource, gpu) = (b.resource.clone(), b.gpu + at);
+                s.leases += 1;
+                s.leased += len;
+                Some(Lease { slab: id, at, len, resource, gpu })
+            });
+            (lease, retired_slabs)
         };
-        let b = s.by_id.get_mut(&id)?;
-        b.used += len;
-        let (resource, gpu) = (b.resource.clone(), b.gpu + at);
-        s.leases += 1;
-        s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu })
+        for r in retired_slabs {
+            C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
+            crate::host::retire(r);
+        }
+        lease
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let emptied = {
+        let (retired_slabs, emptied) = {
             let mut s = slabs();
             s.leases -= 1;
             s.leased -= self.len;
-            match s.by_id.get_mut(&self.slab) {
+            let retired_slabs = s.drain_quarantined();
+            let stamp = crate::host::safe_stamp();
+            let finished = crate::host::finished();
+            let emptied = match s.by_id.get_mut(&self.slab) {
                 Some(b) => {
-                    b.free.give(self.at, self.len);
-                    b.used -= self.len;
-                    if b.used == 0 { s.by_id.remove(&self.slab) } else { None }
+                    if stamp <= finished && b.quarantined.is_empty() {
+                        b.free.give(self.at, self.len);
+                        b.used -= self.len;
+                        if b.used == 0 { s.by_id.remove(&self.slab) } else { None }
+                    } else {
+                        let stamp = stamp.max(b.quarantined.back().map_or(0, |q| q.0));
+                        b.quarantined.push_back((stamp, self.at, self.len));
+                        None
+                    }
                 }
                 None => None,
-            }
+            };
+            (retired_slabs, emptied)
         };
+        for r in retired_slabs {
+            C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
+            crate::host::retire(r);
+        }
         if let Some(b) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
             crate::host::retire(b.resource);
@@ -2912,7 +3032,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                    l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).clamp(1, MOST_GROUPS), 1, 1);
                     job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
                 }
                 at += decoded_indices(triangles);
@@ -2930,7 +3050,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                    l.list.Dispatch(vertices.div_ceil(64).clamp(1, MOST_GROUPS), 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
                 }
                 at += (u64::from(vertices) * 12).next_multiple_of(256);
@@ -3000,7 +3120,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // The array may be written again in place: after any dispatch on this list that
             // read it.
             l.list.ResourceBarrier(&[uav_barrier()]);
-            l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+            l.list.Dispatch(job.count.div_ceil(64).clamp(1, MOST_GROUPS), 1, 1);
         }
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
@@ -3023,7 +3143,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
-    let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
+    let mut scratch_at: Vec<(Result<u64, u64>, u64)> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -3115,9 +3235,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push(Ok(at)),
+                Some((at, _)) => scratch_at.push((Ok(at), need)),
                 None => {
-                    scratch_at.push(Err(scratch_len));
+                    scratch_at.push((Err(scratch_len), need));
                     scratch_len += need.max(1).next_multiple_of(256);
                 }
             }
@@ -3303,11 +3423,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
+        let mut active_scratch: Vec<(u64, u64)> = Vec::new();
+        for ((desc, _, slot), &(at, need)) in descs.iter_mut().zip(&scratch_at) {
+            let cur_start = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
+            let cur_end = cur_start.saturating_add(need.max(1));
+            if active_scratch
+                .iter()
+                .any(|&(s, e)| s == cur_start || (s < cur_end && cur_start < e))
+            {
+                l4.ResourceBarrier(&[uav_barrier()]);
+                active_scratch.clear();
+            }
+            active_scratch.push((cur_start, cur_end));
+            desc.ScratchAccelerationStructureData = cur_start;
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,

@@ -32,6 +32,9 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
 
+/// Maximum `rayQuery_Proceed` iterations per query without a candidate body.
+const RAY_PROCEED_LIMIT: i32 = 4096;
+
 /// What [`Lower::ray_query`] gives.
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
@@ -117,9 +120,15 @@ impl<'a> Lower<'a> {
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
-        let (trace, walk, done, join) =
-            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
+        let (trace, walk, check, abort, done, join) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
         let flags = self.s.m.i32(site.flags);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
@@ -132,11 +141,20 @@ impl<'a> Lower<'a> {
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
         self.s.m.terminate(trace, Term::Br(walk));
         // Every candidate is an opaque triangle: nothing to decide between the steps.
+        let iter = self.s.m.phi(walk, i32t);
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let limit = self.s.m.i32(RAY_PROCEED_LIMIT as u32);
+        let next = self.s.m.bin(walk, Bin::Add, iter, one);
         let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+        self.s.m.terminate(walk, Term::CondBr(more, check, done));
+        let below = self.s.m.cmp(check, pred::SLT, next, limit);
+        self.s.m.terminate(check, Term::CondBr(below, walk, abort));
+        self.s.op(abort, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+        self.s.m.terminate(abort, Term::Br(done));
+        self.s.m.set_phi(iter, vec![(zero, trace), (next, check)]);
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
-        let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
         // (CommittedRayT)
         let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
@@ -190,15 +208,29 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
+    /// Whether an f32 value is finite (neither NaN nor +/-Inf), tested in
+    /// integer arithmetic so host drivers cannot fold it away under fast-math.
+    fn is_finite_f32(&mut self, f: V) -> V {
         let c = self.cur;
-        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
-        for &v in origin.iter().chain(&direction) {
-            let ordered = self.s.m.cmp(c, pred::ORD, v, v);
-            valid = self.s.m.bin(c, Bin::And, valid, ordered);
+        let bits = self.as_int(f);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        self.s.m.cmp(c, pred::IULT, abs, inf)
+    }
+
+    /// Whether the ray is valid: every input finite and `max(tmin, 0.0) < tmax`
+    /// (in `self.cur`), returning `(valid, clamped_tmin)`.
+    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let t0 = self.binary(35, tmin, zero);
+        let mut valid = self.s.m.cmp(c, pred::OLT, t0, tmax);
+        for &v in [tmin, tmax].iter().chain(&origin).chain(&direction) {
+            let finite = self.is_finite_f32(v);
+            valid = self.s.m.bin(c, Bin::And, valid, finite);
         }
-        valid
+        (valid, t0)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -229,7 +261,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let flags = self.s.m.i32(site.flags);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,
@@ -391,6 +423,9 @@ impl<'a> Lower<'a> {
         let (commit, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(yes, commit, join));
         self.s.op(commit, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);
+        if site.flags & sites::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0 {
+            self.s.op(commit, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+        }
         if sites::counted() {
             self.body_count(commit, s, 2);
         }
