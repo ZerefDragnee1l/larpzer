@@ -312,13 +312,24 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
 /// no layout (the title's last barrier left it UNDEFINED) is taken from
 /// and back to UNDEFINED with no access, as the specification asks.
 pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
+    bracket_layouts(&texture.texture, &texture.layouts(), access)
+}
+
+/// Like [`bracket`], using pre-fetched `(subresource, layout)` pairs so callers
+/// inspecting layouts (such as `crate::copyback::behind`) read
+/// `HostTexture::layouts` once.
+pub(crate) fn bracket_layouts(
+    texture: &ID3D12Resource,
+    layouts: &[([u32; 6], u32)],
+    access: u32,
+) -> (Vec<Texture>, Vec<Texture>) {
     let mut there = Vec::new();
     let mut back = Vec::new();
-    for (sub, layout) in texture.layouts() {
+    for &(sub, layout) in layouts {
         if holds(layout, access) {
             continue;
         }
-        let [to, from] = around(&texture.texture, sub, layout, access);
+        let [to, from] = around(texture, sub, layout, access);
         there.push(to);
         back.push(from);
     }
@@ -721,6 +732,22 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     }
 }
 
+/// Whether a depth texture barrier `from -> to` enters unordered access
+/// (`Some(true)`, copying depth -> twin) or leaves it (`Some(false)`, copying
+/// twin -> depth). Returns `None` when staying in or outside unordered access,
+/// or when either side is `LAYOUT_UNDEFINED`.
+fn twin_direction(from: u32, to: u32) -> Option<bool> {
+    let unordered =
+        |layout| matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS);
+    if unordered(to) && !unordered(from) && from != LAYOUT_UNDEFINED {
+        Some(true)
+    } else if unordered(from) && !unordered(to) && to != LAYOUT_UNDEFINED {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 impl Read {
     /// The kept entries that order execute-indirect after them also order
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
@@ -786,12 +813,8 @@ impl Read {
             // barrier, which orders the twin's writes and reads as the
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
-            let unordered = |layout| matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS);
-            let [from, to] = r.layout;
-            if unordered(to) && !unordered(from) && from != LAYOUT_UNDEFINED {
-                self.twins.push((true, at, twin, r.sub));
-            } else if unordered(from) && !unordered(to) && to != LAYOUT_UNDEFINED {
-                self.twins.push((false, at, twin, r.sub));
+            if let Some(into) = twin_direction(r.layout[0], r.layout[1]) {
+                self.twins.push((into, at, twin, r.sub));
             }
         }
         self.textures.push(Texture {
@@ -1214,7 +1237,8 @@ fn layout_holds(layout: u32) -> u32 {
         18 => SHADER | 0x400 | 0x800 | 0x8,
         19 => SHADER | 0x800 | 0x20 | 0x2000,
         20 => 0x8,
-        21 => SHADER,
+        // (DIRECT_GENERIC_READ on the host, [`side`].)
+        21 => SHADER | 0x800 | 0x20 | 0x2000,
         22 => 0x800,
         23 => 0x400,
         _ => 0,
@@ -1623,5 +1647,93 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAYOUT_DIRECT_COMMON: u32 = 18;
+    const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
+    const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
+
+    #[test]
+    fn side_handles_direct_unordered_and_shader_resource_layouts() {
+        assert_eq!(
+            side(LAYOUT_DIRECT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false),
+            (
+                LAYOUT_DIRECT_GENERIC_READ,
+                ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+                SYNC_COMPUTE_SHADING | SYNC_COPY,
+            )
+        );
+        assert_eq!(
+            side(LAYOUT_DIRECT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE)
+        );
+        assert_eq!(
+            side(LAYOUT_DIRECT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY)
+        );
+        assert_eq!(
+            side(LAYOUT_DIRECT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_NONE, true),
+            (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
+        );
+        assert_eq!(
+            side(LAYOUT_DIRECT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, false),
+            (LAYOUT_DIRECT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING)
+        );
+        assert_eq!(made_in(LAYOUT_DIRECT_SHADER_RESOURCE, false), LAYOUT_DIRECT_GENERIC_READ);
+        assert_eq!(made_in(LAYOUT_DIRECT_UNORDERED_ACCESS, true), LAYOUT_COMMON);
+        assert_eq!(made_in(LAYOUT_DIRECT_UNORDERED_ACCESS, false), LAYOUT_DIRECT_UNORDERED_ACCESS);
+    }
+
+    #[test]
+    fn twin_direction_covers_direct_unordered_access() {
+        assert_eq!(twin_direction(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DIRECT_UNORDERED_ACCESS), Some(true));
+        assert_eq!(twin_direction(LAYOUT_DIRECT_UNORDERED_ACCESS, LAYOUT_DIRECT_SHADER_RESOURCE), Some(false));
+        assert_eq!(twin_direction(LAYOUT_UNORDERED_ACCESS, LAYOUT_DIRECT_UNORDERED_ACCESS), None);
+        assert_eq!(twin_direction(LAYOUT_UNDEFINED, LAYOUT_DIRECT_UNORDERED_ACCESS), None);
+        assert_eq!(twin_direction(LAYOUT_DIRECT_UNORDERED_ACCESS, LAYOUT_UNDEFINED), None);
+    }
+
+    #[test]
+    fn holds_and_copy_sync_global_barrier_match_d3d12_rules() {
+        for layout in [
+            LAYOUT_COMMON,
+            LAYOUT_GENERIC_READ,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_DIRECT_COMMON,
+            LAYOUT_DIRECT_GENERIC_READ,
+            LAYOUT_DIRECT_COPY_SOURCE,
+        ] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE), "layout {layout} should hold COPY_SOURCE");
+        }
+        for layout in [
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_COPY_DEST,
+            LAYOUT_DIRECT_UNORDERED_ACCESS,
+            LAYOUT_DIRECT_SHADER_RESOURCE,
+            LAYOUT_DIRECT_COPY_DEST,
+            LAYOUT_UNDEFINED,
+        ] {
+            assert!(
+                !holds(layout, ACCESS_COPY_SOURCE),
+                "layout {layout} must require bracketing for COPY_SOURCE"
+            );
+        }
+
+        let copy_sync = Wait::CopyBefore.global();
+        assert_eq!(
+            copy_sync,
+            Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
+        );
+        assert!(copy_sync.global_takes());
+
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(layout_holds(LAYOUT_DIRECT_SHADER_RESOURCE), layout_holds(LAYOUT_DIRECT_GENERIC_READ));
     }
 }
