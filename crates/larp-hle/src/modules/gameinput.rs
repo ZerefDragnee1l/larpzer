@@ -272,6 +272,10 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// Reuses `out` when polling keys to avoid per-poll heap allocations.
+    fn keys_into(&mut self, out: &mut Vec<KeyState>) {
+        *out = self.keys();
+    }
     /// What sets a pad's motor speeds on the host (slot; low frequency,
     /// left; high frequency, right). Apart from the source: the host's call
     /// can block, and must not hold up the readings.
@@ -322,7 +326,7 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
 /// press shows or hides the panel. The title is not given the key.
-fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+fn perf_key(keys: &mut Vec<KeyState>) {
     const F9: u8 = 0x78;
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let held = keys.iter().any(|k| k.virtual_key == F9);
@@ -330,7 +334,6 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         larp_gpu::overlay::perf::toggle();
     }
     keys.retain(|k| k.virtual_key != F9);
-    keys
 }
 
 /// Diagnostics: F7 captures the next frame with its targets
@@ -338,7 +341,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
 /// title is not given a key taken here.
 #[cfg(feature = "diagnostics")]
-fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+fn record_keys(keys: &mut Vec<KeyState>) {
     const KEYS: [u8; 2] = [0x76, 0x77];
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
     let taken = [true, larp_gpu::passrec::on()];
@@ -356,7 +359,6 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         }
     }
     keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
-    keys
 }
 
 /// The settings menu's share of a poll (`crate::settings`): the actions
@@ -635,6 +637,8 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// Wakes the rumble thread on demand when `set_rumble` updates a motor.
+    rumble_wake: (Mutex<bool>, Condvar),
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -667,6 +671,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            rumble_wake: (Mutex::new(false), Condvar::new()),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -705,7 +710,14 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             loop {
-                std::thread::sleep(POLL);
+                {
+                    let (lock, cv) = &hub.rumble_wake;
+                    let mut pending = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*pending {
+                        pending = cv.wait(pending).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    *pending = false;
+                }
                 hub.rumble();
             }
         });
@@ -729,34 +741,40 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
+        thread_local! {
+            static KEYS_SCRATCH: std::cell::RefCell<Vec<KeyState>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         stats::poll_begins();
-        let (pads, keys) = {
-            let asked = Instant::now();
-            let mut source = lock(&self.source);
-            let wait = asked.elapsed();
-            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
-            let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
-            let held_by_trainer = menu_share::exchange(all_buttons);
-            if held_by_trainer != 0 {
-                for pad in pads.iter_mut().flatten() {
-                    pad.buttons &= !held_by_trainer;
+        KEYS_SCRATCH.with(|cell| {
+            let mut keys = cell.borrow_mut();
+            let pads = {
+                let asked = Instant::now();
+                let mut source = lock(&self.source);
+                let wait = asked.elapsed();
+                let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+                // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
+                let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
+                let held_by_trainer = menu_share::exchange(all_buttons);
+                if held_by_trainer != 0 {
+                    for pad in pads.iter_mut().flatten() {
+                        pad.buttons &= !held_by_trainer;
+                    }
                 }
-            }
-            let typed = Instant::now();
-            let keys = source.keys();
-            stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
-        };
-        #[cfg(feature = "diagnostics")]
-        let keys = record_keys(keys);
-        let keys = perf_key(keys);
-        // Neutralise mapped mouse buttons as well as host keys/pads while
-        // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
-        stats::polled();
-        self.deliver(events);
+                let typed = Instant::now();
+                source.keys_into(&mut keys);
+                stats::poll_host(wait, typed.elapsed());
+                pads
+            };
+            #[cfg(feature = "diagnostics")]
+            record_keys(&mut keys);
+            perf_key(&mut keys);
+            // Neutralise mapped mouse buttons as well as host keys/pads while
+            // the settings overlay or pipeline prewarm owns input.
+            let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+            let events = self.state().poll(&self.devices, pads, &mut keys, blocked);
+            stats::polled();
+            self.deliver(events);
+        });
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
@@ -799,7 +817,7 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         mut pads: [Option<PadState>; PADS],
-        mut keys: Vec<KeyState>,
+        keys: &mut Vec<KeyState>,
         blocked: bool,
     ) -> Vec<Event> {
         let now = now();
@@ -815,7 +833,7 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let typed = if mapped { fallback(keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -828,7 +846,17 @@ impl State {
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        let keys_changed = {
+            let slot = &self.slots[KEYBOARD];
+            !slot.connected
+                || !matches!(
+                    slot.history.back().map(|r| &r.value),
+                    Some(Value::Keys(prev)) if prev.as_slice() == keys.as_slice()
+                )
+        };
+        if keys_changed {
+            self.update(devices, KEYBOARD, Some(Value::Keys(keys.clone())), now, &mut events);
+        }
         events
     }
 
@@ -1330,7 +1358,16 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    let hub = device.hub();
+    hub.rumble[device.index].store(wanted, Ordering::Release);
+    {
+        let (lock, cv) = &hub.rumble_wake;
+        let mut pending = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*pending {
+            *pending = true;
+            cv.notify_one();
+        }
+    }
     stats::rumble(asked.elapsed());
 }
 
@@ -1479,9 +1516,11 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyboardState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1633,6 +1672,10 @@ mod host {
             keys()
         }
 
+        fn keys_into(&mut self, out: &mut Vec<KeyState>) {
+            keys_into(out);
+        }
+
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
                 let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
@@ -1652,38 +1695,104 @@ mod host {
         }
     }
 
-    /// Keys held down while our process has focus, none without it.
-    pub(super) fn keys() -> Vec<KeyState> {
-        let mut down = Vec::new();
-        if focused() {
-            // Left/right modifier keys only, as devices report them; no
-            // mouse buttons (below 0x08).
-            let held: Vec<u8> = (0x08..=0xFE_u8)
-                .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                // SAFETY: plain queries.
-                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                .collect();
-            down.extend(held);
-        }
-        down.into_iter()
-            .map(|vk| KeyState {
-                // SAFETY: plain query.
-                scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-                virtual_key: vk,
-                // shortcut: no characters (code point 0);
-                // the title reads scan codes and virtual keys only.
-                ..Default::default()
-            })
-            .collect()
+    thread_local! {
+        static ATTACHED_TID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    fn detach_attached() {
+        ATTACHED_TID.with(|attached| {
+            let prev = attached.replace(0);
+            if prev != 0 {
+                // SAFETY: plain queue detach for this thread.
+                unsafe { AttachThreadInput(GetCurrentThreadId(), prev, 0) };
+            }
+        });
+    }
+
+    fn read_keyboard_state(fg_tid: u32, state: &mut [u8; 256]) -> bool {
+        // SAFETY: plain query.
+        let cur_tid = unsafe { GetCurrentThreadId() };
+        if fg_tid != cur_tid {
+            let attached_ok = ATTACHED_TID.with(|attached| {
+                let prev = attached.get();
+                if prev != fg_tid {
+                    if prev != 0 {
+                        // SAFETY: detaches previously attached foreground thread.
+                        unsafe { AttachThreadInput(cur_tid, prev, 0) };
+                    }
+                    // SAFETY: attaches to foreground thread in our own process so
+                    // `GetKeyboardState` reads its message-queue key state.
+                    if unsafe { AttachThreadInput(cur_tid, fg_tid, 1) } != 0 {
+                        attached.set(fg_tid);
+                        true
+                    } else {
+                        attached.set(0);
+                        false
+                    }
+                } else {
+                    true
+                }
+            });
+            if !attached_ok {
+                return false;
+            }
+        } else {
+            detach_attached();
+        }
+        // SAFETY: `state` has room for all 256 virtual-key bytes.
+        unsafe { GetKeyboardState(state.as_mut_ptr()) != 0 }
+    }
+
+    /// Keys held down while our process has focus, none without it.
+    pub(super) fn keys_into(out: &mut Vec<KeyState>) {
+        out.clear();
+        let Some(fg_tid) = focused_thread() else {
+            detach_attached();
+            return;
+        };
+        let mut state = [0u8; 256];
+        if read_keyboard_state(fg_tid, &mut state) {
+            for vk in (0x08..0x10_u8).chain(0x13..=0xFE_u8) {
+                if state[usize::from(vk)] & 0x80 != 0 {
+                    out.push(KeyState {
+                        // SAFETY: plain query.
+                        scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                        virtual_key: vk,
+                        // shortcut: no characters (code point 0);
+                        // the title reads scan codes and virtual keys only.
+                        ..Default::default()
+                    });
+                }
+            }
+        } else {
+            for vk in (0x08..0x10_u8).chain(0x13..=0xFE_u8) {
+                // SAFETY: plain queries.
+                if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                    out.push(KeyState {
+                        // SAFETY: plain query.
+                        scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                        virtual_key: vk,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+
+    /// Keys held down while our process has focus, none without it.
+    pub(super) fn keys() -> Vec<KeyState> {
+        let mut out = Vec::new();
+        keys_into(&mut out);
+        out
+    }
+
+    /// Foreground window's thread if it belongs to our process.
+    fn focused_thread() -> Option<u32> {
         let mut process = 0;
-        // SAFETY: plain queries; a null window gives process 0.
+        // SAFETY: plain queries; a null window gives thread 0 / process 0.
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            let tid = GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+            (tid != 0 && process == GetCurrentProcessId()).then_some(tid)
         }
     }
 

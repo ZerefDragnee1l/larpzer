@@ -24,6 +24,9 @@ static MADE: Mutex<Option<HashMap<Site, (u64, u64)>>> = Mutex::new(None);
 /// the function this is called in (which is `#[track_caller]`).
 #[track_caller]
 pub(crate) fn at(what: &'static str, bytes: u64) {
+    if !cfg!(feature = "diagnostics") && !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     let site = (what, Location::caller());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let entry = made.get_or_insert_with(HashMap::new).entry(site).or_default();
@@ -33,6 +36,9 @@ pub(crate) fn at(what: &'static str, bytes: u64) {
 
 /// Says what was made since the last line, per frame, most made first.
 pub(crate) fn log(frames: f64) {
+    if !cfg!(feature = "diagnostics") && !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     let made = MADE.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut sites: Vec<(Site, (u64, u64))> = made.into_iter().collect();
     sites.sort_by_key(|&(_, (n, _))| std::cmp::Reverse(n));

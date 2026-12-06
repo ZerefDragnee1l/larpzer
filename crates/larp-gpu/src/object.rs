@@ -42,18 +42,22 @@ pub fn guid_text(g: &Iid) -> String {
 #[repr(C)]
 pub struct Object {
     functions: *const *const (),
-    /// Device index (bits 0-2) and bookkeeping bits; all zero.
-    bits: u32,
+    /// Device index (bits 0-2) and bookkeeping bits (bits 30-31 track
+    /// whether this object ever held a host name or private data).
+    bits: AtomicU32,
     refs: AtomicU32,
 }
-// SAFETY: the table is static and immutable; the count is atomic.
+// SAFETY: the table is static and immutable; the counts are atomic.
 unsafe impl Sync for Object {}
+
+const HAS_PRIVATE: u32 = 1 << 31;
+const HAS_NAME: u32 = 1 << 30;
 
 impl Object {
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
             functions: table.0.as_ptr(),
-            bits: 0,
+            bits: AtomicU32::new(0),
             refs: AtomicU32::new(0),
         }
     }
@@ -148,7 +152,16 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
             let held = hold();
-            private_data().retain(|&(object, _), _| object != this as usize);
+            // SAFETY: `this` starts with an `Object` header.
+            let bits = unsafe { &*this }.bits.load(Ordering::Relaxed);
+            if bits & HAS_PRIVATE != 0 {
+                private_data().retain(|&(object, _), _| object != this as usize);
+            }
+            if bits & HAS_NAME != 0 {
+                if let Some(named) = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    named.remove(&(this as usize));
+                }
+            }
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
             drop(held);
@@ -176,6 +189,11 @@ extern "system" fn get_private_data(
     let (Some(id), Some(size)) = (unsafe { (id.as_ref(), size.as_mut()) }) else {
         return E_INVALIDARG;
     };
+    // SAFETY: `this` starts with an `Object` header.
+    if unsafe { &*this }.bits.load(Ordering::Relaxed) & HAS_PRIVATE == 0 {
+        *size = 0;
+        return NOT_FOUND;
+    }
     let map = private_data();
     let Some(value) = map.get(&(this as usize, *id)) else {
         *size = 0;
@@ -205,13 +223,17 @@ extern "system" fn set_private_data(
     let Some(&id) = (unsafe { id.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let mut map = private_data();
     if data.is_null() {
-        map.remove(&(this as usize, id));
+        // SAFETY: `this` starts with an `Object` header.
+        if unsafe { &*this }.bits.load(Ordering::Relaxed) & HAS_PRIVATE != 0 {
+            private_data().remove(&(this as usize, id));
+        }
     } else {
+        // SAFETY: `this` starts with an `Object` header.
+        unsafe { &*this }.bits.fetch_or(HAS_PRIVATE, Ordering::Relaxed);
         // SAFETY: the title passes `size` bytes.
         let value = unsafe { std::slice::from_raw_parts(data, size as usize) };
-        map.insert((this as usize, id), value.to_vec());
+        private_data().insert((this as usize, id), value.to_vec());
     }
     S_OK
 }
@@ -240,6 +262,10 @@ pub(crate) fn title_name(this: This) -> Option<String> {
 /// The object methods' name setter: names reach our log, and the host copy
 /// made after it where host objects are named.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
+    let names_on = crate::host::names_on();
+    if !names_on && !tracing::enabled!(tracing::Level::TRACE) {
+        return S_OK;
+    }
     let name = if name.is_null() {
         String::new()
     } else {
@@ -249,11 +275,13 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
     };
     tracing::trace!(object = ?this, %name, "object: named");
-    if crate::host::names_on() && !name.is_empty() {
+    if names_on && !name.is_empty() {
         static COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !COUNTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::debug!(%name, "object names: the title names its objects, the first");
         }
+        // SAFETY: `this` starts with an `Object` header.
+        unsafe { &*this }.bits.fetch_or(HAS_NAME, Ordering::Relaxed);
         let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
         named.get_or_insert_default().insert(this as usize, name);
     }

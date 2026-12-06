@@ -65,7 +65,7 @@
 //! code, and a reader of a released texture's address faults where it
 //! reads, which names it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
@@ -209,17 +209,17 @@ struct ItemBlock {
 
 #[derive(Default)]
 struct Kepts {
-    by_resource: HashMap<usize, Arc<Kept>>,
+    by_resource: crate::host::FastMap<usize, Arc<Kept>>,
     /// By the buffer's mapped address: what the check finds a reader's
     /// pointer in.
     #[cfg(feature = "diagnostics")]
-    by_data: HashMap<usize, Arc<Kept>>,
+    by_data: crate::host::FastMap<usize, Arc<Kept>>,
     /// Asked for with a host copy already made (a write sent before the
     /// ask), or owed a copy that no list could take: copied once behind
     /// the next submission.
     first: Vec<(Arc<Kept>, Arc<HostTexture>)>,
     /// The blocks of live items, by address.
-    items: HashMap<usize, ItemBlock>,
+    items: crate::host::FastMap<usize, ItemBlock>,
 }
 
 static KEPT: LazyLock<RwLock<Kepts>> = LazyLock::new(RwLock::default);

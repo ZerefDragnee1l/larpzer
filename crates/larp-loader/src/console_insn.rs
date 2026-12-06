@@ -53,6 +53,15 @@ const ZERO_BUDGET: u64 = 1 << 30;
 /// The answers a remembered region gives before it is forgotten, so that a
 /// region freed or protected meanwhile does not stay writable for long.
 const REGION_USES: u32 = 4096;
+/// The writable regions each thread remembers, avoiding `VirtualQuery`
+/// cache thrashing.
+const REGION_SLOTS: usize = 16;
+/// Cached decoded instructions per thread, avoiding repeated `iced_x86` decoding at hot RIPs.
+#[cfg(windows)]
+const DECODED_SLOTS: usize = 16;
+/// Maximum byte signature cached per decoded RIP (covers single instructions and zeroing loops).
+#[cfg(windows)]
+const CACHE_SIG_BYTES: usize = 32;
 /// The lengths a `clwb` with a memory operand can have.
 const CLWB_LEN: std::ops::RangeInclusive<u64> = 4..=15;
 /// The bytes left in the faulting instruction's page from which the caller
@@ -398,14 +407,14 @@ fn zero_loop_run(rax: u64, limit: u64, max: u64) -> Run {
 #[derive(Debug, Clone, Copy)]
 struct Regions {
     /// Start, end, answers left (0: the slot is empty).
-    slots: [(u64, u64, u32); 4],
+    slots: [(u64, u64, u32); REGION_SLOTS],
     /// The slot the next region takes.
     next: usize,
 }
 
 impl Regions {
     const EMPTY: Regions = Regions {
-        slots: [(0, 0, 0); 4],
+        slots: [(0, 0, 0); REGION_SLOTS],
         next: 0,
     };
 
@@ -465,9 +474,74 @@ impl Answers {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy)]
+struct CachedDecoded {
+    rip: u64,
+    sig_len: u8,
+    sig: [u8; CACHE_SIG_BYTES],
+    decoded: Decoded,
+}
+
+#[cfg(windows)]
+impl CachedDecoded {
+    const EMPTY: Self = Self {
+        rip: 0,
+        sig_len: 0,
+        sig: [0; CACHE_SIG_BYTES],
+        decoded: Decoded {
+            op: None,
+            next: 0,
+            short: false,
+        },
+    };
+}
+
+#[cfg(windows)]
+struct DecodedCache {
+    slots: [CachedDecoded; DECODED_SLOTS],
+    next: usize,
+}
+
+#[cfg(windows)]
+impl DecodedCache {
+    const EMPTY: Self = Self {
+        slots: [CachedDecoded::EMPTY; DECODED_SLOTS],
+        next: 0,
+    };
+
+    fn get(&self, rip: u64) -> Option<(usize, &[u8], Decoded)> {
+        self.slots
+            .iter()
+            .find(|slot| slot.sig_len != 0 && slot.rip == rip)
+            .map(|slot| {
+                let len = slot.sig_len as usize;
+                (len, &slot.sig[..len], slot.decoded)
+            })
+    }
+
+    fn insert(&mut self, rip: u64, sig_bytes: &[u8], decoded: Decoded) {
+        if sig_bytes.is_empty() || sig_bytes.len() > CACHE_SIG_BYTES {
+            return;
+        }
+        let idx = self
+            .slots
+            .iter()
+            .position(|slot| slot.sig_len == 0 || slot.rip == rip)
+            .unwrap_or(self.next % DECODED_SLOTS);
+        let slot = &mut self.slots[idx];
+        slot.rip = rip;
+        slot.sig_len = sig_bytes.len() as u8;
+        slot.sig[..sig_bytes.len()].copy_from_slice(sig_bytes);
+        slot.decoded = decoded;
+        self.next = (idx + 1) % DECODED_SLOTS;
+    }
+}
+
+#[cfg(windows)]
 thread_local! {
-    static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
-    static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
+    static REGIONS: std::cell::RefCell<Regions> = const { std::cell::RefCell::new(Regions::EMPTY) };
+    static ANSWERS: std::cell::RefCell<Answers> = const { std::cell::RefCell::new(Answers::EMPTY) };
+    static DECODED_CACHE: std::cell::RefCell<DecodedCache> = const { std::cell::RefCell::new(DecodedCache::EMPTY) };
 }
 
 /// Exceptions handled (diagnostics).
@@ -502,20 +576,59 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
     // processor fetched the instruction from.
     unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
-    let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
-    if decoded.short && room < WINDOW && next_page_readable(rip) {
-        // SAFETY: the rest of the window lies in the page after `Rip`'s,
-        // which Windows said is readable.
-        unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
-        decoded = classify(&bytes, rip);
-    }
+    let mut avail = room;
+    let cached = DECODED_CACHE
+        .try_with(|cache| {
+            let cache = cache.try_borrow().ok()?;
+            let (sig_len, sig, decoded) = cache.get(rip)?;
+            if sig_len > avail && avail < WINDOW && next_page_readable(rip) {
+                // SAFETY: the rest of the window lies in the page after `Rip`'s,
+                // which Windows said is readable.
+                unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
+                avail = WINDOW;
+            }
+            (sig_len <= avail && &bytes[..sig_len] == sig).then_some(decoded)
+        })
+        .ok()
+        .flatten();
+    let decoded = match cached {
+        Some(decoded) => decoded,
+        None => {
+            let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
+            if decoded.short && room < WINDOW && next_page_readable(rip) {
+                // SAFETY: the rest of the window lies in the page after `Rip`'s,
+                // which Windows said is readable.
+                unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
+                avail = WINDOW;
+                decoded = classify(&bytes, rip);
+            }
+            if let Some(op) = decoded.op
+                && !matches!(op, Op::Clwb { .. } | Op::Replaced)
+            {
+                let span = decoded.next.saturating_sub(rip) as usize;
+                let sig_len = if matches!(op, Op::ZeroLoop { .. }) {
+                    span
+                } else {
+                    span.min(15)
+                };
+                if (1..=CACHE_SIG_BYTES).contains(&sig_len) && sig_len <= avail {
+                    let _ = DECODED_CACHE.try_with(|cache| {
+                        if let Ok(mut cache) = cache.try_borrow_mut() {
+                            cache.insert(rip, &bytes[..sig_len], decoded);
+                        }
+                    });
+                }
+            }
+            decoded
+        }
+    };
     let Some(op) = decoded.op else { return 0 };
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
     }
     let (name, bit) = op.kind();
-    if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
+    if LOGGED.load(Relaxed) & bit == 0 && LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
         tracing::debug!(
             at = format_args!("{rip:#x}"),
             "console instruction: emulating {name}"
@@ -720,12 +833,7 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 /// thread remembers no such region.
 #[cfg(windows)]
 fn writable_end(at: u64) -> Option<u64> {
-    let remembered = REGIONS.try_with(|r| {
-        let mut regions = r.get();
-        let end = regions.find(at);
-        r.set(regions);
-        end
-    });
+    let remembered = REGIONS.try_with(|r| r.try_borrow_mut().ok()?.find(at));
     if let Ok(Some(end)) = remembered {
         return Some(end);
     }
@@ -738,9 +846,9 @@ fn writable_end(at: u64) -> Option<u64> {
     let start = info.BaseAddress as u64;
     let end = start.saturating_add(info.RegionSize as u64);
     let _ = REGIONS.try_with(|r| {
-        let mut regions = r.get();
-        regions.remember(start, end);
-        r.set(regions);
+        if let Ok(mut regions) = r.try_borrow_mut() {
+            regions.remember(start, end);
+        }
     });
     Some(end)
 }
@@ -749,7 +857,7 @@ fn writable_end(at: u64) -> Option<u64> {
 /// address and thread.
 #[cfg(windows)]
 fn next_page_readable(rip: u64) -> bool {
-    if let Ok(Some(readable)) = ANSWERS.try_with(|a| a.get().get(rip)) {
+    if let Ok(Some(readable)) = ANSWERS.try_with(|a| a.try_borrow().ok()?.get(rip)) {
         return readable;
     }
     let page = (rip & !(PAGE - 1)).wrapping_add(PAGE);
@@ -767,9 +875,9 @@ fn next_page_readable(rip: u64) -> bool {
             && readable.contains(&(info.Protect & 0xff))
     });
     let _ = ANSWERS.try_with(|a| {
-        let mut answers = a.get();
-        answers.put(rip, readable);
-        a.set(answers);
+        if let Ok(mut answers) = a.try_borrow_mut() {
+            answers.put(rip, readable);
+        }
     });
     readable
 }
@@ -818,4 +926,27 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     };
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
     replaced
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_cache_matches_signature_and_rejects_modified_bytes() {
+        let mut cache = DecodedCache::EMPTY;
+        let code = [0x0f, 0x01, 0xfc]; // clzero
+        let decoded = classify(&code, 0x1000);
+        assert_eq!(decoded.op, Some(Op::Clzero { addr32: false }));
+        cache.insert(0x1000, &code, decoded);
+
+        let (len, sig, hit) = cache.get(0x1000).expect("cached entry");
+        assert_eq!(len, 3);
+        assert_eq!(sig, &code);
+        assert_eq!(hit, decoded);
+
+        let patched = [0xeb, 0x01, 0xfc];
+        assert_ne!(sig, &patched[..len]);
+        assert!(cache.get(0x2000).is_none());
+    }
 }

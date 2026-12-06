@@ -478,6 +478,8 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Draws counted locally on this list and flushed to `DRAWN` on submission/reset/drop.
+    drawn_local: u64,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -792,6 +794,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.flush_drawn();
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -799,12 +802,20 @@ impl Drop for State {
 }
 
 impl State {
+    fn flush_drawn(&mut self) {
+        let n = std::mem::take(&mut self.drawn_local);
+        if n != 0 {
+            DRAWN.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.flush_drawn();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -1817,11 +1828,7 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
-    })
+    find(address).map_or(0, |s| ((s.gpu(address) - s.host_gpu()) & 15) as u32)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -2070,7 +2077,11 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            drawn_local,
         } = self;
+        if *drawn_local != 0 {
+            DRAWN.fetch_add(std::mem::take(drawn_local), Ordering::Relaxed);
+        }
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -2325,16 +2336,19 @@ impl State {
 
     fn sync_heaps(&mut self, list: &HostList) {
         if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
-            heaps.iter().flatten().for_each(|h| list.keep(h));
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut n = 0;
+            for &h in &self.heaps {
+                if h != 0
+                    && let Some(host) = crate::descriptor::heap(h as This).host()
+                {
+                    list.keep(&host.heap);
+                    heaps[n] = Some(host.heap.clone());
+                    n += 1;
+                }
+            }
             // SAFETY: an open list and shader-visible heaps.
-            unsafe { list.list.SetDescriptorHeaps(&heaps) };
+            unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -3349,9 +3363,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = s.gpu(*a) - s.host_gpu();
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`larp_shader::emit::USER_VIEW_BIAS`).
@@ -3427,9 +3439,8 @@ impl State {
                 return None;
             };
             refresh_root_srv(list, &s, address, size, s.left(address));
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            let gpu = s.gpu(address);
+            (gpu, gpu - s.host_gpu())
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -4147,10 +4158,8 @@ impl State {
         // A host copy at a title address: its buffer and the address's
         // offset there.
         let copy_at = |s: &crate::shadow::Shadow, address: u64| -> (ID3D12Resource, u64, String, u64) {
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let what = format!("copy {} {}", s.id(), s.placement());
-            (s.buffer.clone(), s.gpu(address) - base, what, s.left(address))
+            (s.buffer.clone(), s.gpu(address) - s.host_gpu(), what, s.left(address))
         };
         // A buffer view's host bytes: the copy the slot's making finds.
         let buffer_view = |view: &View| -> Option<(u64, u64, Host)> {
@@ -4821,7 +4830,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    self.drawn_local += 1;
                     true
                 }
                 Err(_) => false,
@@ -6208,7 +6217,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.drawn_local += 1;
         }
         self.queried(list, ran);
         if !ran {
@@ -6245,13 +6254,22 @@ impl State {
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
     fn set_hud_scissors(&self, list: &HostList, viewport: D3D12_VIEWPORT) {
-        let rects: Vec<RECT> = self.scissors.iter().map(|r| RECT {
+        let to_rect = |r: &RECT| RECT {
             left: (viewport.TopLeftX + r.left as f32 * viewport.Width / 3840.0).floor() as i32,
             right: (viewport.TopLeftX + r.right as f32 * viewport.Width / 3840.0).ceil() as i32,
             top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
             bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
-        }).collect();
-        scissors(list, &rects);
+        };
+        if self.scissors.len() <= 16 {
+            let mut rects = [RECT::default(); 16];
+            for (dst, r) in rects.iter_mut().zip(&self.scissors) {
+                *dst = to_rect(r);
+            }
+            scissors(list, &rects[..self.scissors.len()]);
+        } else {
+            let rects: Vec<RECT> = self.scissors.iter().map(to_rect).collect();
+            scissors(list, &rects);
+        }
     }
 
     fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
@@ -6496,7 +6514,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.drawn_local += 1;
         }
         self.queried(list, ran);
         if !ran {
@@ -6760,7 +6778,7 @@ impl State {
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.drawn_local += 1;
         }
         true
     }
@@ -7421,10 +7439,8 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
-        // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        // SAFETY: an open list on a device that supports depth bounds (`ID3D12GraphicsCommandList7` inherits `1`).
+        unsafe { list.list7.OMSetDepthBounds(min, max) };
     }
 }

@@ -254,6 +254,9 @@ impl Source for Scripted {
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
     }
+    fn keys_into(&mut self, out: &mut Vec<super::KeyState>) {
+        self.host.keys_into(out);
+    }
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
     }

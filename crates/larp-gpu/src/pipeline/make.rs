@@ -342,8 +342,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             && !p.dropped_once.load(Ordering::Relaxed)
             && let Some(budget) = pipeline_wait_budget()
         {
-            wait_budgeted(p, frame, budget);
-            if p.made.get().is_none() {
+            let waited = wait_budgeted(p, frame, budget);
+            if waited && p.made.get().is_none() {
                 // This pipeline has now lost a draw to the budget once;
                 // the next ask waits in full (below), so an unknown
                 // one-time draw can only be lost once, never forever.
@@ -529,9 +529,13 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         e.longest = e.longest.max(waited);
         if IN_WAIT.fetch_sub(1, Ordering::Relaxed) == 1 {
             e.ended = Some(Instant::now());
+            drop(episode);
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            AVAILABLE.notify_all();
         }
-    } else {
-        IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+    } else if IN_WAIT.fetch_sub(1, Ordering::Relaxed) == 1 {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AVAILABLE.notify_all();
     }
 }
 
@@ -671,10 +675,7 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
-    }
+    queue.bump(p);
 }
 
 /// A draw or dispatch keeps what it would write when its pipeline is still
@@ -959,7 +960,11 @@ pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
-    AT_PHASES.store(true, Ordering::Relaxed);
+    AT_PHASES.store(true, Ordering::Release);
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AVAILABLE.notify_all();
+    }
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1072,54 +1077,47 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
-///
-/// The frame's budget is one for all threads together: a thread that
-/// waits takes what is left of it and gives back what it did not use.
-/// Counted only when a wait had ended, the budget was one per thread: each
-/// of the title's five recording threads began its first wait of a frame
-/// with nothing counted yet and waited the whole half second, 2.5 s of
-/// waiting in every frame in which pipelines were being made (several runs:
-/// "2504 ms waiting for pipelines" in each such frame).
+/// Runs `f` while frame `frame` has budget left, accounting actual elapsed
+/// wait time after `f` returns instead of pre-reserving `left` before
+/// sleeping (which would starve concurrent recording threads in the same
+/// frame into dropping draws).
 fn run_with_frame_budget(
     spent_lock: &Mutex<(u64, Duration)>,
     budget: Duration,
     frame: u64,
     f: impl FnOnce(Duration),
-) {
+) -> bool {
     let left = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
-        spent.1 += left;
-        left
+        budget.saturating_sub(spent.1)
     };
     if left.is_zero() {
-        return;
+        return false;
     }
     let started = Instant::now();
     f(left);
-    let waited = started.elapsed().min(left);
+    let waited = started.elapsed();
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
         if spent.0 == frame {
-            spent.1 = spent.1.saturating_sub(left - waited);
+            spent.1 = spent.1.saturating_add(waited);
         }
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
+        waited.as_micros() as u64,
     );
+    true
 }
 
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now).
+    // The frame the budget belongs to, and what was waited of it so far.
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
@@ -1127,6 +1125,7 @@ fn wait(p: &Pending, frame: u64) {
         if !p.computes() && claim(p) {
             make_here(p);
         } else {
+            bump(p);
             until_made(p, left);
         }
     });
@@ -1134,12 +1133,15 @@ fn wait(p: &Pending, frame: u64) {
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
-fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+fn wait_budgeted(p: &Arc<Pending>, frame: u64, budget: Duration) -> bool {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
+        if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
+            bump(p);
+        }
         until_made(p, left);
-    });
+    })
 }
 
 /// Where a pipeline stands with the makers.
@@ -1153,6 +1155,8 @@ const MAKING: u8 = 3;
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Workers currently building an item popped from `queued`.
+    queued_active: usize,
 }
 
 impl Queue {
@@ -1160,6 +1164,7 @@ impl Queue {
         Self {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            queued_active: 0,
         }
     }
 
@@ -1179,16 +1184,47 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    /// Moves `p` to the front of the requested queue if it is still waiting
+    /// there, without pushing duplicate entries.
+    fn bump(&mut self, p: &Arc<Pending>) {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+            return;
+        }
+        if self.requested.front().is_some_and(|front| Arc::ptr_eq(front, p)) {
+            return;
+        }
+        let entry = if self.requested.back().is_some_and(|back| Arc::ptr_eq(back, p)) {
+            self.requested.pop_back()
+        } else if let Some(pos) = self.requested.iter().position(|q| Arc::ptr_eq(q, p)) {
+            self.requested.remove(pos)
+        } else {
+            None
+        };
+        self.requested.push_front(entry.unwrap_or_else(|| p.clone()));
+    }
+
+    fn pop_for_worker(&mut self, max_queued: usize, pause_queued: bool) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+        {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some((p, false));
+        }
+        if pause_queued || self.queued_active >= max_queued {
+            return None;
+        }
         // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
+        let p = std::iter::from_fn(|| self.queued.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        self.queued_active += 1;
+        Some((p, true))
+    }
+
+    #[cfg(test)]
+    fn pop(&mut self) -> Option<Arc<Pending>> {
+        self.pop_for_worker(usize::MAX, false).map(|(p, _)| p)
     }
 }
 
@@ -1218,13 +1254,38 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn active_queued_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        (logical / 4).clamp(1, 4)
+    })
+}
+
+fn queued_policy() -> (usize, bool) {
+    if HOLD.load(Ordering::Acquire) || AT_PHASES.load(Ordering::Acquire) {
+        (usize::MAX, false)
+    } else {
+        (active_queued_limit(), IN_WAIT.load(Ordering::Relaxed) > 0)
+    }
+}
+
+fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
-            return p;
+        let (max_queued, pause_queued) = queued_policy();
+        if let Some(item) = queue.pop_for_worker(max_queued, pause_queued) {
+            return item;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn release_queued_slot(from_queued: bool) {
+    if from_queued {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.queued_active = queue.queued_active.saturating_sub(1);
+        AVAILABLE.notify_one();
     }
 }
 
@@ -1294,11 +1355,12 @@ fn workers() -> bool {
                     }
                     loop {
                         let asked = Instant::now();
-                        let p = next();
+                        let (p, from_queued) = next();
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        release_queued_slot(from_queued);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -1423,5 +1485,98 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn queue_bump_deduplicates_and_moves_to_front() {
+        let a = Arc::new(Pending::new(Vec::new(), None));
+        let b = Arc::new(Pending::new(Vec::new(), None));
+        let c = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&a, REQUESTED), Some(true));
+        assert_eq!(queue.push(&b, REQUESTED), Some(true));
+        assert_eq!(queue.push(&c, REQUESTED), Some(true));
+        queue.bump(&b);
+        queue.bump(&b);
+        assert_eq!(queue.requested.len(), 3);
+        queue.bump(&c);
+        queue.bump(&c);
+        assert_eq!(queue.requested.len(), 3);
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &c));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &b));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &a));
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn queue_throttles_queued_work_under_cap_and_wait() {
+        let q0 = Arc::new(Pending::new(Vec::new(), None));
+        let q1 = Arc::new(Pending::new(Vec::new(), None));
+        let req = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&q0, QUEUED), Some(true));
+        assert_eq!(queue.push(&q1, QUEUED), Some(true));
+        assert_eq!(queue.push(&req, REQUESTED), Some(true));
+
+        // Requested work pops even when queued work is paused and capped at 0.
+        let (first, from_queued) = queue.pop_for_worker(0, true).unwrap();
+        assert!(!from_queued);
+        assert!(Arc::ptr_eq(&first, &req));
+
+        // Queued work pauses while title threads are waiting.
+        assert!(queue.pop_for_worker(2, true).is_none());
+
+        // Capped at 1 active queued item: first pops, second waits.
+        let (second, from_queued) = queue.pop_for_worker(1, false).unwrap();
+        assert!(from_queued);
+        assert!(Arc::ptr_eq(&second, &q0));
+        assert!(queue.pop_for_worker(1, false).is_none());
+    }
+
+    #[test]
+    fn run_with_frame_budget_does_not_starve_concurrent_waiters() {
+        let spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let budget = Duration::from_millis(50);
+        let gate = (Mutex::new(0usize), Condvar::new());
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    run_with_frame_budget(&spent, budget, 1, |left| {
+                        assert_eq!(left, budget);
+                        let (lock, cv) = &gate;
+                        let mut entered = lock.lock().unwrap();
+                        *entered += 1;
+                        cv.notify_all();
+                        let deadline = Instant::now() + Duration::from_millis(200);
+                        while *entered < 2 {
+                            let rest = deadline.saturating_duration_since(Instant::now());
+                            if rest.is_zero() {
+                                break;
+                            }
+                            entered = cv.wait_timeout(entered, rest).unwrap().0;
+                        }
+                    });
+                });
+            }
+        });
+        assert_eq!(*gate.0.lock().unwrap(), 2);
+
+        let exhausted_spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let short_budget = Duration::from_millis(5);
+        run_with_frame_budget(&exhausted_spent, short_budget, 1, |_| {
+            std::thread::sleep(Duration::from_millis(25));
+        });
+        let mut ran_same_frame = false;
+        run_with_frame_budget(&exhausted_spent, short_budget, 1, |_| {
+            ran_same_frame = true;
+        });
+        assert!(!ran_same_frame);
+
+        let mut ran_next_frame = false;
+        run_with_frame_budget(&exhausted_spent, short_budget, 2, |left| {
+            assert_eq!(left, short_budget);
+            ran_next_frame = true;
+        });
+        assert!(ran_next_frame);
     }
 }

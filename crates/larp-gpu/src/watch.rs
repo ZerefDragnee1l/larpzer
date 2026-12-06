@@ -566,10 +566,12 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
 
 /// The write-watch journal, shared read lock taken.
 fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
+    let mut contended = false;
     let g = match JOURNAL.try_read() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
+            contended = true;
             let started = std::time::Instant::now();
             let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
             let g = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
@@ -581,7 +583,9 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
             g
         }
     };
-    crate::stall::took(1);
+    if cfg!(feature = "diagnostics") || contended {
+        crate::stall::took(1);
+    }
     g
 }
 
@@ -698,11 +702,11 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
     // view memory, 150,000 blocks, nearly all clean: the lookups were most
     // of the 60-90 ms a frame of "guards". What the loop adds to
     // the set meanwhile is the block it stands at or ones before it.
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
-    if clean.len() == last - first {
+    if g.clean.range(first..last).count() == last - first {
         // Nothing written, mapped or new since the range was last taken.
         return written;
     }
+    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
     let mut next_clean = 0;
     let mut uncommitted_until = first;
     for block in first..=last {
