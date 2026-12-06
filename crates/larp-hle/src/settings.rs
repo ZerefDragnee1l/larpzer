@@ -207,16 +207,38 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn output_size_alias(text: &str) -> &str {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("4k") || t.eq_ignore_ascii_case("2160p") {
+        "3840x2160"
+    } else if t.eq_ignore_ascii_case("1440p") {
+        "2560x1440"
+    } else if t.eq_ignore_ascii_case("1080p") {
+        "1920x1080"
+    } else if t.eq_ignore_ascii_case("936p") {
+        "1664x936"
+    } else if t.eq_ignore_ascii_case("720p") {
+        "1280x720"
+    } else {
+        t
+    }
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
+    let lookup = if matches!(s.target, Target::OutputSize { .. }) {
+        output_size_alias(value)
+    } else {
+        value
+    };
     if let Some(i) = s
         .choices
         .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(value))
+        .position(|c| c.text.eq_ignore_ascii_case(lookup))
     {
         return Some(Some(i));
     }
@@ -282,8 +304,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
+        Target::OutputSize { .. } => {
+            let key = output_size_alias(&text);
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
+        }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -830,13 +855,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
                     write(block, 0x638, Kind::Bool, 1.0);
-                    let legacy = if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") {
+                    let active = if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") {
                         larp_gpu::hud_layout::active_virtual_size()
-                            .or_else(|| larp_gpu::hud_layout::selected_virtual_size((w, h)))
-                            .unwrap_or((3840, 2160))
                     } else {
-                        (3840, 2160)
+                        None
                     };
+                    let legacy = legacy_ui_size(active);
                     write(block, 0x63C, Kind::U32, f64::from(legacy.0));
                     write(block, 0x640, Kind::U32, f64::from(legacy.1));
                 }
@@ -1024,6 +1048,14 @@ pub unsafe fn asking(manager: usize) {
     drop(copy);
 }
 
+/// Resolves the legacy UI surface size (`+0x63C/+0x640`) for sub-4K outputs.
+/// Only uses a virtual HUD layout when `ultrawide_output` actually installed one;
+/// standard sub-4K Series X/S outputs (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`)
+/// use `(3840, 2160)` to match the patched UI memory pool.
+fn legacy_ui_size(active_virtual: Option<(u32, u32)>) -> (u32, u32) {
+    active_virtual.unwrap_or((3840, 2160))
+}
+
 /// The calling thread, for the log.
 fn thread() -> String {
     // SAFETY: a plain query.
@@ -1033,7 +1065,9 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::effective_block_value;
+    use larp_game::settings::{SETTINGS, Target, size_of};
+
+    use super::{effective_block_value, legacy_ui_size, parse};
 
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
@@ -1048,5 +1082,33 @@ mod tests {
         assert_eq!(effective_block_value("taa", None, true, true), None);
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
+
+    #[test]
+    fn output_size_parses_exact_and_shorthand_presets() {
+        let res = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        let parsed_dims = |raw: &str| {
+            parse(res, raw)
+                .flatten()
+                .map(|idx| size_of(res.choices[idx].value))
+        };
+        assert_eq!(parsed_dims("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parsed_dims("1440p"), Some((2560, 1440)));
+        assert_eq!(parsed_dims("1080P"), Some((1920, 1080)));
+        assert_eq!(parsed_dims("936p"), Some((1664, 936)));
+        assert_eq!(parsed_dims("720p"), Some((1280, 720)));
+        assert_eq!(parsed_dims("4k"), Some((3840, 2160)));
+        assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
+        assert_eq!(parse(res, "default"), Some(None));
+        assert_eq!(parse(res, "800x600"), None);
+    }
+
+    #[test]
+    fn legacy_ui_size_only_uses_active_virtual_hud() {
+        assert_eq!(legacy_ui_size(None), (3840, 2160));
+        assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
     }
 }
