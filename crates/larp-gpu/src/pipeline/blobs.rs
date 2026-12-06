@@ -576,6 +576,9 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// This thread is making a pipeline a title thread waited for
+    /// ([`in_play`]).
+    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -635,6 +638,35 @@ impl std::ops::Deref for BlobBytes {
 fn fast_blob_read() -> bool {
     static FAST: OnceLock<bool> = OnceLock::new();
     *FAST.get_or_init(|| std::env::var_os("LARP_FAST_BLOB_READ").is_some_and(|v| v == "1"))
+}
+
+/// Runs `f` counting the pipelines it creates as in play: made by a title
+/// thread that waited for them ([`super::make::wait_for`]).
+pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts the thread's earlier state back, also if `f` unwinds.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_PLAY_NOW.with(|now| now.set(self.0));
+        }
+    }
+    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
+    f()
+}
+
+/// Counts a creation towards the in-play split when this thread is in
+/// [`in_play`]: with its blob or compiled without one, and the time in the
+/// driver's creation call.
+fn note_in_play(from_blob: bool, driver: Duration) {
+    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
+        return;
+    }
+    let counts = if from_blob {
+        &COUNTS.in_play_from_blob
+    } else {
+        &COUNTS.in_play_compiled
+    };
+    counts.add(driver);
 }
 
 /// What [`read`] found for a pipeline.
@@ -753,6 +785,10 @@ struct Counts {
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
+    /// Creation by a title thread that waited for it ([`in_play`]): with its
+    /// blob, and compiled without one.
+    in_play_from_blob: Timed,
+    in_play_compiled: Timed,
     /// The bytes of the blobs pipelines were created with, by kind: what a
     /// pipeline kept alive holds on the host's side is about its blob.
     blob_bytes: [AtomicU64; 3],
@@ -772,8 +808,29 @@ static COUNTS: Counts = Counts {
     read: Timed::new(),
     with_blob: [const { Timed::new() }; 3],
     without: [const { Timed::new() }; 3],
+    in_play_from_blob: Timed::new(),
+    in_play_compiled: Timed::new(),
     blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
+
+/// In-play creations of one kind (with a blob or compiled without one), with
+/// the time in the driver's creation call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct InPlay {
+    pub(crate) n: u64,
+    pub(crate) total_ms: f64,
+    pub(crate) longest_ms: f64,
+}
+
+/// In-play creations from their blob and compiled without one ([`in_play`]).
+pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
+    let one = |timed: &Timed| InPlay {
+        n: timed.n(),
+        total_ms: timed.0[1].load(Relaxed) as f64 / 1e3,
+        longest_ms: timed.0[2].load(Relaxed) as f64 / 1e3,
+    };
+    (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
+}
 
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
@@ -819,7 +876,9 @@ fn pipeline_in<T>(
             };
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
+                    let driver = created.elapsed();
+                    COUNTS.with_blob[kind].add(driver);
+                    note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -864,7 +923,9 @@ fn pipeline_in<T>(
         let _call = call("make", name);
         create(None)?
     };
-    COUNTS.without[kind].add(created.elapsed());
+    let driver = created.elapsed();
+    COUNTS.without[kind].add(driver);
+    note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
