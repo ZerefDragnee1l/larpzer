@@ -197,6 +197,8 @@ pub fn run(
         } else {
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }
+    } else if matches!(console, Console::SeriesS) {
+        larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
     drop(original);
     larp_loader::report_crashes();
