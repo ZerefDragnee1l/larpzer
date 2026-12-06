@@ -70,8 +70,10 @@ pub fn controls_mode() -> ControlsMode {
     ControlsMode::from_u8(CONTROLS_MODE.load(Ordering::Acquire))
 }
 
-/// Switches [`controls_mode`] live without requiring a restart. Updating
-/// mouse/keyboard capture state and button icons still depend on startup hooks.
+/// Switches [`controls_mode`] live without requiring a restart. Mouse capture,
+/// direct camera look (`crate::mousehook`), and world-map mouse controls
+/// (`crate::mapmouse`) switch live; only Scaleform button icons remain
+/// restart-bound.
 pub fn set_controls_mode_live(mode: ControlsMode) {
     let _ = controls_mode();
     CONTROLS_MODE.store(mode as u8, Ordering::Release);

@@ -77,10 +77,11 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
     }
 }
 
-/// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
-/// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
+/// Direct 1:1 mouse camera is on by default unless opted out via
+/// `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`, so the hook installs even
+/// when starting in Gamepad mode and switches live with [`mouse::mnk_enabled`].
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
+    parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
 });
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -146,7 +147,7 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
+    if BASE.load(Ordering::Relaxed) != 0 && mouse::mnk_enabled() {
         CAM_DX.fetch_add(dx, Ordering::Relaxed);
         CAM_DY.fetch_add(dy, Ordering::Relaxed);
     }
@@ -158,18 +159,29 @@ pub fn clear_motion() {
     CAM_DY.store(0, Ordering::Relaxed);
 }
 
-/// Whether the mouse turns the camera directly now: the hook is in, the
-/// title asked for the camera lately, and no weapon / radio wheel is open.
-/// Otherwise the mouse goes to the right stick.
+fn camera_live_when(
+    installed: bool,
+    mnk_enabled: bool,
+    rs_mouse_active: bool,
+    recent: bool,
+    radial_open: bool,
+) -> bool {
+    installed && mnk_enabled && !rs_mouse_active && recent && !radial_open
+}
+
+/// Whether the mouse turns the camera directly now: the hook is in, mouse and
+/// keyboard controls are active, the title asked for the camera lately, and no
+/// weapon / radio wheel is open. Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
-    if BASE.load(Ordering::Relaxed) == 0
-        || !mouse::mnk_enabled()
-        || mouse::right_stick_mouse_active()
-    {
+    let installed = BASE.load(Ordering::Relaxed) != 0;
+    let mnk = mouse::mnk_enabled();
+    let rs = mouse::right_stick_mouse_active();
+    if !installed || !mnk || rs {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    let recent = last != 0 && now_us().saturating_sub(last) < LIVE_US;
+    camera_live_when(installed, mnk, rs, recent, cached_radial_wheel_active())
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
@@ -395,5 +407,24 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn camera_live_tracks_live_controls_mode_switches() {
+        use crate::modules::gameinput::mouse::{ControlsMode, controls_mode, mnk_enabled, set_controls_mode_live};
+
+        let prev = controls_mode();
+        set_controls_mode_live(ControlsMode::Pad);
+        assert!(!super::camera_live_when(true, mnk_enabled(), false, true, false));
+
+        set_controls_mode_live(ControlsMode::Mnk);
+        assert!(super::camera_live_when(true, mnk_enabled(), false, true, false));
+        assert!(!super::camera_live_when(true, mnk_enabled(), false, true, true));
+
+        set_controls_mode_live(ControlsMode::Auto);
+        assert!(super::camera_live_when(true, mnk_enabled(), false, true, false));
+        assert!(!super::camera_live_when(true, mnk_enabled(), true, true, false));
+
+        set_controls_mode_live(prev);
     }
 }

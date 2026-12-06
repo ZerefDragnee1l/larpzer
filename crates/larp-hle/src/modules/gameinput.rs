@@ -191,6 +191,44 @@ pub(crate) fn maps_keys_active() -> bool {
     maps_keys()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostPadSource {
+    XInput,
+    PlayStationHid,
+}
+
+impl HostPadSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::XInput => "a host pad",
+            Self::PlayStationHid => "a PlayStation host pad",
+        }
+    }
+}
+
+fn record_host_pad_activity(
+    activity: &PadActivity,
+    ever_used: &std::sync::atomic::AtomicBool,
+    slot: usize,
+    source: HostPadSource,
+    pad: &PadState,
+    at: u64,
+) -> bool {
+    activity.observe(slot, pad, at);
+    if pad.pressed()
+        && !ever_used.load(Ordering::Relaxed)
+        && !ever_used.swap(true, Ordering::Relaxed)
+    {
+        tracing::debug!(slot, "input: first activity on {}", source.label());
+        return true;
+    }
+    false
+}
+
+fn observe_host_pad(slot: usize, source: HostPadSource, pad: &PadState) {
+    record_host_pad_activity(&ACTIVITY, &HOST_PAD_USED, slot, source, pad, now());
+}
+
 #[cfg(test)]
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
@@ -212,6 +250,31 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     activity.gone(1);
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
+}
+
+#[cfg(test)]
+#[test]
+fn host_pad_first_press_disables_pad_mode_keyboard_standin_for_xinput_and_ps_hid() {
+    use mouse::ControlsMode::{Auto, Mnk, Pad};
+    for source in [HostPadSource::XInput, HostPadSource::PlayStationHid] {
+        let activity = PadActivity::new();
+        let ever_used = std::sync::atomic::AtomicBool::new(false);
+        let idle = PadState { left_x: 0.1, ..Default::default() };
+        let pressed = PadState { buttons: A, ..Default::default() };
+
+        assert!(!record_host_pad_activity(&activity, &ever_used, 0, source, &idle, 10));
+        assert!(!ever_used.load(Ordering::Relaxed));
+        assert!(activity.maps_keys(Pad, ever_used.load(Ordering::Relaxed), 10));
+
+        assert!(record_host_pad_activity(&activity, &ever_used, 0, source, &pressed, 100));
+        assert!(ever_used.load(Ordering::Relaxed));
+        assert!(!activity.maps_keys(Pad, ever_used.load(Ordering::Relaxed), 101));
+        assert!(!activity.maps_keys(Pad, ever_used.load(Ordering::Relaxed), 500_000));
+        assert!(!activity.maps_keys(Auto, ever_used.load(Ordering::Relaxed), 101));
+        assert!(activity.maps_keys(Mnk, ever_used.load(Ordering::Relaxed), 101));
+
+        assert!(!record_host_pad_activity(&activity, &ever_used, 0, source, &pressed, 200));
+    }
 }
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
@@ -258,11 +321,7 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        ACTIVITY.observe(slot, pad, now());
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
-            HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: first activity on a host pad");
-        }
+        observe_host_pad(slot, HostPadSource::XInput, pad);
     }
 
     /// `slot` was found empty: the next pad there starts a count of its own.
@@ -1678,11 +1737,7 @@ mod host {
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
-                if !HOST_PAD_USED.load(Ordering::Relaxed) && ps_pad.pressed() {
-                    HOST_PAD_USED.store(true, Ordering::Relaxed);
-                    tracing::debug!(slot, "input: first activity on a PlayStation host pad");
-                }
+                observe_host_pad(slot, HostPadSource::PlayStationHid, &ps_pad);
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);
