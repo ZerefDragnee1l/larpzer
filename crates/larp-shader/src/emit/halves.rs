@@ -236,6 +236,7 @@ mod tests {
         for g in 0..groups {
             let r = ((g * 3) % 28) as u32;
             let vr = 256 + r;
+            // Group of 6 insts: (mov -> cvt_f32_f16 [half=true]), (mov -> add_f32 [comp=true]), (mov -> cmp_eq_u32 [comp=false])
             words.push((0x3F << 25) | (r << 17) | (0x01 << 9));                  // v_mov_b32 v[r], s0
             words.push((0x3F << 25) | ((r + 1) << 17) | (0x0B << 9) | vr);       // v_cvt_f32_f16 v[r+1], v[r]
             words.push((0x3F << 25) | (r << 17) | (0x01 << 9) | 1);              // v_mov_b32 v[r], s1

@@ -349,8 +349,8 @@ fn wanted() -> (Generator, u32) {
         return (generator, 0);
     }
     match offered_by(generator) {
-        Ok(most) => (generator, asked().min(most)),
-        Err(_) => (generator, 0),
+        Ok(most) if can(generator) => (generator, asked().min(most)),
+        _ => (generator, 0),
     }
 }
 
@@ -477,7 +477,7 @@ fn available_dlss() -> Result<u32, String> {
         tracing::info!("{note}");
     }
     crate::mfg::try_unlock_loaded_providers();
-    Ok(crate::mfg::effective_max_generated(most.unwrap_or(1)).clamp(1, MOST_GENERATED))
+    Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
 }
 
 /// Where NGX looks for the model `nvngx_dlssg.dll`, as a message says it:
@@ -1803,7 +1803,6 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
         );
         return None;
     }
-    crate::mfg::try_unlock_loaded_providers();
     Some(NgxFeature { handle: handle as usize, params: params as usize })
 }
 

@@ -199,9 +199,9 @@ struct Card {
 }
 
 /// Small title buffers' copies (under [`CARD_LEAST`]), alive
-/// (they stay in the PC's memory). Then per frame line (taken): 1/2 copies
-/// asked for (bound, or brought up to date) in the card's memory and in
-/// the PC's only.
+/// (they stay in the PC's memory). Then, since the frame-rate line that
+/// last logged them (it takes them): 1/2 copies asked for (bound, or brought
+/// up to date) in the card's memory and in the PC's only.
 pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Since the last frame line, why `Shadow::merge_under_writes` asked for
@@ -293,6 +293,12 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let host = host()?;
     if !host.card_ready() {
+        return None;
+    }
+    // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
+    // copy is not made either: the copy stays on the host. Uploads that
+    // return host memory are never gated on this.
+    if !crate::host::host_ram_ok() {
         return None;
     }
     // Only while the card has room by the layer's budget
@@ -739,9 +745,10 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Returns a snapshot buffer to the pool: refuses single buffers larger than
-/// [`SNAPSHOT_POOL_KEPT`], and keeps at most 8 buffers up to [`SNAPSHOT_POOL_KEPT`]
-/// bytes in all.
+/// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
+/// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
+/// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
+/// [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
     if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
         return;
@@ -3887,7 +3894,10 @@ pub(crate) fn trim_staging() {
     let now = crate::host::coarse_ms();
     let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let finished = crate::host::finished();
-    let dropped = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()).staging.trim_idle(finished, now, idle_ms);
+    let dropped = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.trim_idle(finished, now, idle_ms),
+        Err(_) => return,
+    };
     drop(dropped);
 }
 

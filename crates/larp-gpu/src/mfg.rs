@@ -88,6 +88,11 @@ pub fn external_loaded() -> bool {
     EXTERNAL_LOADED.load(Ordering::Acquire)
 }
 
+/// Whether the Ada `ngx_mfg_gate` in a loaded `nvngx_dlssg*.dll` has been patched.
+pub fn gate_patched() -> bool {
+    GATE_PATCHED.load(Ordering::Acquire)
+}
+
 pub(crate) fn classify_adapter_description(description: &str) -> Arch {
     let upper = description.to_ascii_uppercase();
     let has_ada = upper

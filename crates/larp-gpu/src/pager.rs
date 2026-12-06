@@ -165,9 +165,33 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
+/// The pool budget to lower the title's to: the launch's own where it asked
+/// for one, else — on a card whose dedicated memory is under 10 GiB — a
+/// third of the smaller of that and the process's current card budget,
+/// else none (the title's stands). The classification is by the adapter's
+/// physical memory, not the process budget (which moves with other
+/// processes and `--card-budget`): a large card under pressure is not a
+/// small card. The title's budgets are sized for a console's memory and
+/// it asks the system nothing, so on an 8 GB card the unasked-for budget
+/// streams past what the card can hold beside the title's other memory
+/// and the layer's own heaps; a third leaves that memory its room while
+/// staying near the 2500 MB the setup guide recommends there.
+/// [`lower_budget`] still only ever lowers.
+fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+    if asked != 0 {
+        return asked;
+    }
+    if physical == 0 || physical >= (10 << 30) {
+        return 0;
+    }
+    (process_budget.min(physical) / 3) & !0xFFFF
+}
+
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
-/// ratio.
+/// ratio. Where the launch asked for none and the adapter's dedicated
+/// memory is under 10 GiB, a third of the smaller of that and the
+/// process's card budget is asked for instead ([`auto_stream_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -188,6 +212,10 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// the title's leaves the title's.
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let asked = auto_stream_budget(asked, process, physical);
     if asked == 0 {
         return;
     }
@@ -198,7 +226,8 @@ fn lower_budget() {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
+            source
         );
         return;
     }
@@ -218,9 +247,10 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
+        source,
         mb(0),
         mb(1)
     );
@@ -436,6 +466,25 @@ struct State {
     counted: u64,
 }
 
+/// Settles resting blocks in place, keeping the vector's allocation for later waits.
+fn settle_resting(
+    resting: &mut Vec<(u32, usize, u32)>,
+    mut written: impl FnMut(u32, usize) -> bool,
+    mut release: impl FnMut(u32, usize, u32),
+) {
+    let mut i = 0;
+    while i < resting.len() {
+        let (page, order, committed) = resting[i];
+        if written(page, order) {
+            i += 1;
+        } else {
+            // Resting ranges are independent; their order does not affect release.
+            resting.swap_remove(i);
+            release(page, order, committed);
+        }
+    }
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -471,9 +520,13 @@ impl State {
     /// `page`. Asks the scheduler's destination index with the allocator's
     /// lock held: counted, with its time.
     fn written(&self, page: u32, order: usize) -> bool {
+        Self::written_at(self.base, page, order)
+    }
+
+    fn written_at(base: usize, page: u32, order: usize) -> bool {
         let Some(f) = IN_FLIGHT.get() else { return false };
         let started = std::time::Instant::now();
-        let written = f(self.address(page), PAGE << order);
+        let written = f(base + page as usize * PAGE, PAGE << order);
         add(IN_FLIGHT_ASKS, 1);
         add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
         written
@@ -494,18 +547,16 @@ impl State {
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
-        if self.resting.is_empty() {
-            return;
-        }
-        let resting = std::mem::take(&mut self.resting);
-        for (page, order, committed) in resting {
-            if self.written(page, order) {
-                self.resting.push((page, order, committed));
-            } else {
-                self.decommit(page, committed);
-                self.buddy.give(page, order);
-            }
-        }
+        let base = self.base;
+        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        settle_resting(
+            resting,
+            |page, order| Self::written_at(base, page, order),
+            |page, order, committed| {
+                Self::decommit_at(base, page, committed);
+                buddy.give(page, order);
+            },
+        );
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
@@ -537,10 +588,14 @@ impl State {
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
     fn decommit(&self, page: u32, pages: u32) {
+        Self::decommit_at(self.base, page, pages);
+    }
+
+    fn decommit_at(base: usize, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
-        let (at, len) = (self.address(page), pages as usize * PAGE);
+        let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
@@ -1041,4 +1096,64 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
+        const MIB: u64 = 1 << 20;
+        // An asked-for budget always stands, whatever the card.
+        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
+        // No ask: a third of the smaller of process budget and the adapter's
+        // physical memory, gated on the physical size being under 10 GiB.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        // A larger adapter whose process budget currently sits below the
+        // gate (pressure, or a low --card-budget) is not a small card.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
+        // At and above the physical gate, and with either figure unknown,
+        // nothing is asked for.
+        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 0, 0), 0);
+        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn settling_resting_entries_reuses_capacity_while_reads_remain_in_flight() {
+        let mut resting = Vec::with_capacity(8);
+        resting.extend([(1u32, 0usize, 1u32), (2, 0, 1), (3, 0, 1), (4, 0, 1)]);
+        let capacity = resting.capacity();
+        let mut released = [0u32; 2];
+        let mut released_count = 0;
+
+        settle_resting(
+            &mut resting,
+            |page, _| page % 2 == 0,
+            |page, _, _| {
+                released[released_count] = page;
+                released_count += 1;
+            },
+        );
+
+        released.sort_unstable();
+        assert_eq!(released, [1, 3]);
+        assert_eq!(resting.len(), 2);
+        assert!(resting.iter().all(|(page, _, _)| page % 2 == 0));
+        assert_eq!(resting.capacity(), capacity);
+
+        for _ in 0..32 {
+            settle_resting(
+                &mut resting,
+                |_, _| true,
+                |_, _, _| panic!("in-flight entries must remain"),
+            );
+            assert_eq!(resting.capacity(), capacity);
+        }
+    }
 }

@@ -12,7 +12,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{Pick, QUEUED, State, file, save, share, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -69,6 +69,7 @@ const SENS_STEPS: &[f32] = &[
 enum ControlRow {
     InputMode,
     ButtonIcons,
+    Profile,
     Enabled,
     Sensitivity,
     InvertY,
@@ -83,6 +84,7 @@ fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
         ControlRow::InputMode,
         ControlRow::ButtonIcons,
+        ControlRow::Profile,
         ControlRow::Enabled,
         ControlRow::Sensitivity,
         ControlRow::InvertY,
@@ -118,6 +120,10 @@ pub(super) struct Menu {
     rebind: Option<Rebind>,
     /// Ignore navigation keys until all keys are released after a rebind finishes.
     rebind_swallow: bool,
+    /// After the import's file dialog closed: the menu and the title get no
+    /// input until every key has been up this long (the dialog's Enter / Esc
+    /// may still be down, or its focus not yet back).
+    dialog_release: Option<Instant>,
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
@@ -219,22 +225,31 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style: the way to the new look.
+    // The first page ends with the menu's style (the way to the new look) and
+    // the export and import of the settings.
     if page == TAB_PICTURE {
         if let Some(pos) = list.iter().position(|&i| s.opts[i].def.key == "frame_generator") {
             list.insert(pos + 1, MFG_UNLOCKER_ROW);
         } else {
             list.push(MFG_UNLOCKER_ROW);
         }
-        list.push(STYLE_ROW);
+        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
     }
     list
 }
 
 /// The menu's style as a row of the classic panel (not one of the options).
 const STYLE_ROW: usize = usize::MAX;
+/// The settings export and import, rows of the classic panel after the style.
+const EXPORT_ROW: usize = usize::MAX - 1;
+const IMPORT_ROW: usize = usize::MAX - 2;
 /// The MFG Unlocker start toggle as a row of the classic panel.
-const MFG_UNLOCKER_ROW: usize = usize::MAX - 1;
+const MFG_UNLOCKER_ROW: usize = usize::MAX - 3;
+
+/// Whether a row of a page is one of these and no option.
+fn special(o: usize) -> bool {
+    o >= MFG_UNLOCKER_ROW
+}
 
 /// Where `pick` stands in an option's picks: the default first.
 pub(super) fn index(pick: Pick) -> usize {
@@ -262,6 +277,22 @@ fn nearest_sens_idx(sens: f32) -> usize {
         .map_or(4, |(i, _)| i)
 }
 
+/// How long every key must be up after the import's file dialog closed.
+const DIALOG_RELEASE: Duration = Duration::from_millis(300);
+
+/// One poll while the menu waits for the keys to come up after the file
+/// dialog: the deadline to keep waiting for, or `None` when it is over. A key
+/// down (the dialog's Enter, Esc, a click) puts the deadline off again.
+fn release_step(until: Instant, now: Instant, anything: bool) -> Option<Instant> {
+    if anything {
+        Some(now + DIALOG_RELEASE)
+    } else if now >= until {
+        None
+    } else {
+        Some(until)
+    }
+}
+
 /// Legacy signature kept for callers/tests without raw key list.
 #[allow(dead_code)]
 pub fn input(held: u32, anything: bool) -> bool {
@@ -276,6 +307,28 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    // The settings import's file dialog ran on a thread of its own: take its
+    // result, and give the title and the menu nothing while it is open.
+    if let Some(result) = share::take_picked() {
+        let note = share::finish_pick(s, result);
+        s.menu.note = Some(note);
+        s.menu.held = held;
+        s.menu.dialog_release = Some(Instant::now() + DIALOG_RELEASE);
+        if s.menu.open {
+            show(s);
+        }
+        return true;
+    }
+    if share::picking() {
+        s.menu.held = held;
+        return true;
+    }
+    if let Some(until) = s.menu.dialog_release {
+        s.menu.dialog_release = release_step(until, Instant::now(), anything);
+        // Whatever was down at the end counts as released: nothing fires from it.
+        s.menu.held = if s.menu.dialog_release.is_some() { held } else { 0 };
+        return true;
+    }
     // While listening for a keybind press, capture the next keyboard key.
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
@@ -419,6 +472,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.edit = None;
     s.menu.rebind = None;
     s.menu.rebind_swallow = false;
+    s.menu.dialog_release = None;
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
     s.menu.note = None;
@@ -475,7 +529,15 @@ fn act_on(s: &mut State, act: u32) {
         }
         return;
     }
-    if let Some(e) = s.menu.edit.filter(|_| o != STYLE_ROW && o != MFG_UNLOCKER_ROW) {
+    if o == EXPORT_ROW && act & CONFIRM != 0 {
+        s.menu.note = Some(share::export(s));
+        return;
+    }
+    if o == IMPORT_ROW && act & CONFIRM != 0 {
+        s.menu.note = Some(share::start_import(s));
+        return;
+    }
+    if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
@@ -506,7 +568,7 @@ fn act_on(s: &mut State, act: u32) {
                 s.menu.edit = Some(super::extra::current(s, idx));
             }
         }
-    } else if act & CONFIRM != 0 && o != STYLE_ROW {
+    } else if act & CONFIRM != 0 && !special(o) {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
@@ -560,7 +622,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::InvertY
         | ControlRow::WheelInvert
         | ControlRow::KeyboardDriving => 2,
-        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults => 3,
+        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
@@ -574,6 +636,10 @@ fn control_current_edit_idx(s: &State, row: ControlRow) -> usize {
         ControlRow::ButtonIcons => {
             super::extra::start("prompts").map_or(0, |i| super::extra::current(s, i))
         }
+        ControlRow::Profile => mouse::Profile::ALL
+            .iter()
+            .position(|&p| p == mouse::profile())
+            .unwrap_or(0),
         ControlRow::Enabled => usize::from(mouse::live_enabled()),
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
@@ -593,6 +659,9 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
         ControlRow::InputMode => start_edit_choice_text("controls", idx),
         ControlRow::ButtonIcons => start_edit_choice_text("prompts", idx),
+        ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
+            .label()
+            .to_owned(),
         ControlRow::Enabled
         | ControlRow::InvertY
         | ControlRow::WheelInvert => {
@@ -615,7 +684,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
         },
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
         ControlRow::ResetDefaults => match idx {
-            1 => "Standard (GTA)".to_owned(),
+            1 => "Standard PC".to_owned(),
             2 => "Standard FPS".to_owned(),
             _ => "cancel".to_owned(),
         },
@@ -654,6 +723,24 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 larp_core::i18n::text(label_key)
             ));
             return;
+        }
+        ControlRow::Profile => {
+            let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
+            if p == mouse::profile() {
+                return;
+            }
+            mouse::set_profile(p).map(|path| {
+                format!(
+                    "Controls profile -> {} ({}){}",
+                    p.label(),
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    if p == mouse::Profile::Custom {
+                        ": bindings kept."
+                    } else {
+                        ": all bindings replaced."
+                    }
+                )
+            })
         }
         ControlRow::Enabled => {
             let on = idx != 0;
@@ -722,7 +809,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::ResetDefaults => match idx {
             1 => mouse::reset_defaults().map(|p| {
                 format!(
-                    "Reset all controls to GTA Standard PC defaults ({}).",
+                    "Reset all controls to Standard PC defaults ({}).",
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             }),
@@ -1016,6 +1103,12 @@ fn control_row_info(
             "look.start.prompts.label",
             "look.start.prompts.about",
         ),
+        ControlRow::Profile => (
+            "Controls profile",
+            mouse::profile().label().to_owned(),
+            "preset",
+            "Modern PC = the built-in layout, Classic PC = traditional PC action layout. Picking one replaces every binding; changing even one binding turns it into Custom.",
+        ),
         ControlRow::Enabled => (
             "Mouse & keyboard",
             on_off(mouse::live_enabled()),
@@ -1080,7 +1173,7 @@ fn control_row_info(
             "Reset / Preset",
             "choose...".to_owned(),
             "action",
-            "Reset to GTA Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).",
+            "Reset to Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).",
         ),
     }
 }
@@ -1254,14 +1347,19 @@ fn show_classic(s: &State) {
             continue;
         };
         let selected = top + slot == at;
-        if o == STYLE_ROW {
+        if o != MFG_UNLOCKER_ROW && special(o) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
+            let (label, value, when) = match o {
+                STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
+                EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
+                _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
+            };
             rows.push(row(
                 if selected { Band::Selected } else { Band::Plain },
                 vec![
-                    span(LABEL_AT, larp_core::i18n::text("look.menu_style.label"), tone),
-                    span(VALUE_AT, larp_core::i18n::text("look.menu_style.classic"), Tone::Value),
-                    span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now),
+                    span(LABEL_AT, larp_core::i18n::text(label), tone),
+                    span(VALUE_AT, larp_core::i18n::text(value), Tone::Value),
+                    span(WHEN_AT, larp_core::i18n::text(when), Tone::Now),
                 ],
             ));
             continue;
@@ -1347,17 +1445,15 @@ fn show_classic(s: &State) {
         ));
     }
     rows.push(rule());
-    let style_row = list.get(at) == Some(&STYLE_ROW);
-    let mfg_row = list.get(at) == Some(&MFG_UNLOCKER_ROW);
-    let selected = list
-        .get(at)
-        .filter(|&&o| o != STYLE_ROW && o != MFG_UNLOCKER_ROW)
-        .map(|&o| &s.opts[o]);
-    let mut about = match selected {
-        Some(o) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
-        None if mfg_row => wrap(larp_core::i18n::text("look.start.mfg_unlocker.about"), (COLUMNS - 2) as usize),
-        None if style_row => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
-        None => Vec::new(),
+    let special_row = list.get(at).copied().filter(|&o| special(o));
+    let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
+    let mut about = match (selected, special_row) {
+        (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
+        (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+        (None, Some(MFG_UNLOCKER_ROW)) => wrap(larp_core::i18n::text("look.start.mfg_unlocker.about"), (COLUMNS - 2) as usize),
+        (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
+        (None, None) => Vec::new(),
     };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
@@ -1385,7 +1481,7 @@ fn show_classic(s: &State) {
                 (file::when_localized(when), tone, running)
             }
         },
-        None if mfg_row => match super::extra::start("mfg_unlocker") {
+        None if special_row == Some(MFG_UNLOCKER_ROW) => match super::extra::start("mfg_unlocker") {
             Some(idx) if super::extra::fixed(idx) => {
                 let val = if crate::mfg::enabled() { "1" } else { "0" };
                 (
@@ -1439,4 +1535,22 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn keys_still_down_after_the_dialog_keep_the_menu_waiting() {
+        let t0 = Instant::now();
+        let until = t0 + DIALOG_RELEASE;
+        // Enter still down: the wait starts over from now.
+        let later = t0 + DIALOG_RELEASE * 2;
+        assert_eq!(release_step(until, later, true), Some(later + DIALOG_RELEASE));
+        // Nothing down but the time is not up (focus may not be back yet).
+        assert_eq!(release_step(until, t0 + Duration::from_millis(10), false), Some(until));
+        // Up for the whole time: over.
+        assert_eq!(release_step(until, until, false), None);
+    }
 }

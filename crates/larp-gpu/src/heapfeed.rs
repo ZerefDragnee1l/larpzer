@@ -272,7 +272,10 @@ pub(crate) fn trim_idle() {
     let now = crate::host::coarse_ms();
     let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let finished = crate::host::finished();
-    let dropped = feed().staging.trim_idle(finished, now, idle_ms);
+    let dropped = match FEED.try_lock() {
+        Ok(mut feed) => feed.staging.trim_idle(finished, now, idle_ms),
+        Err(_) => return,
+    };
     drop(dropped);
 }
 

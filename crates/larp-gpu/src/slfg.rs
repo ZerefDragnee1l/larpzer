@@ -275,9 +275,10 @@ fn load_and_init() -> Result<(), String> {
     let loaded = load(&path)?;
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
-    let dirs = plugin_dirs(&dir);
-    let dir_wides: Vec<Vec<u16>> = dirs.iter().map(|d| wide(d)).collect();
-    let paths: Vec<*const u16> = dir_wides.iter().map(|w| w.as_ptr()).collect();
+    let dlss_dir = crate::dlss::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
+    let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
+    let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
+    let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
     let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
     let log_wide = log_dir.as_deref().map(wide);
     let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
@@ -366,29 +367,6 @@ fn requirements(sl: &Sl, feature: u32) -> String {
     )
 }
 
-fn plugin_dirs(sl_dir: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut push_unique = |cand: PathBuf| {
-        let abs = std::path::absolute(&cand).unwrap_or(cand);
-        let norm = abs.to_string_lossy().to_ascii_lowercase();
-        if !dirs.iter().any(|existing: &PathBuf| existing.to_string_lossy().to_ascii_lowercase() == norm) {
-            dirs.push(abs);
-        }
-    };
-    push_unique(sl_dir.to_path_buf());
-    if let Some(model_dir) = crate::dlss::model_folder().map(PathBuf::from).filter(|p| p.is_dir()) {
-        push_unique(model_dir);
-    }
-    if let Some(exe_dlss) = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("dlss")))
-        .filter(|p| p.is_dir())
-    {
-        push_unique(exe_dlss);
-    }
-    dirs
-}
-
 fn adapter_desc_if_hardware(adapter: &IDXGIAdapter1) -> Option<(String, windows::Win32::Foundation::LUID)> {
     // SAFETY: querying adapter descriptor on a live adapter.
     let desc = unsafe { adapter.GetDesc1() }.ok()?;
@@ -454,6 +432,39 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
 fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+/// Plugin and NGX feature search folders passed to `slInit`: Streamline's own
+/// folder always comes first (so Streamline loads its plugins from there),
+/// followed by the DLSS model folder (`LARP_DLSS_PATH` / `<exe>\dlss`) when
+/// distinct. Streamline's `sl.common` forwards all `paths_to_plugins` entries
+/// to `NVSDK_NGX_FeatureCommonInfo::PathListInfo` on `slSetD3DDevice`, so
+/// omitting the DLSS folder causes larp's subsequent NGX DLSS Super Resolution
+/// init to fail with `0xBAD00004` (`FeatureNotFound`) unless `nvngx_dlss.dll`
+/// is duplicated into `<exe>\streamline` (issue #1080).
+fn plugin_search_paths(streamline_dir: &Path, dlss_dir: Option<&Path>) -> Vec<PathBuf> {
+    let primary = std::path::absolute(streamline_dir).unwrap_or_else(|_| streamline_dir.to_path_buf());
+    let mut dirs = vec![primary.clone()];
+    if let Some(dlss) = dlss_dir {
+        let secondary = std::path::absolute(dlss).unwrap_or_else(|_| dlss.to_path_buf());
+        if !same_path(&primary, &secondary) {
+            dirs.push(secondary);
+        }
+    }
+    dirs
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
 }
 
 /// The interposer is NVIDIA's, by its Authenticode signature.
@@ -728,6 +739,8 @@ struct State {
     hudless_tagged: bool,
     /// Whether `BUFFER_UI_COLOR_AND_ALPHA` was tagged on the last frame.
     ui_tagged: bool,
+    /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
+    stepped_down: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
 }
@@ -921,7 +934,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
-    if on && state.most == 0 {
+    if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
         options.num_back_buffers = buffers();
@@ -932,10 +945,14 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
         let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
-        let sl_max = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         state.native_most = native_most;
-        state.most = sl_max;
+        state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+    } else if on && state.native_most != 0 && !state.stepped_down {
+        let refreshed = crate::mfg::effective_max_generated(state.native_most).clamp(1, 5);
+        if refreshed != state.most {
+            state.most = refreshed;
+        }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
     if on == state.on && generated == state.generated {
@@ -964,6 +981,14 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         state.on = on;
         state.generated = generated;
+        if on && !crate::mfg::gate_patched() {
+            crate::mfg::try_unlock_loaded_providers();
+            let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
+            if unlocked > state.most {
+                state.most = unlocked;
+                tracing::info!(most = state.most, "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load");
+            }
+        }
         if !on {
             FG_PER.store(1, Relaxed);
         }
@@ -992,6 +1017,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
                 state.on = true;
                 state.generated = fallback;
                 state.most = state.most.min(fallback);
+                state.stepped_down = true;
                 return;
             }
         }
@@ -1112,4 +1138,27 @@ pub(crate) fn line(frames: f64) {
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_search_paths_includes_distinct_dlss_folder_second() {
+        let sl = Path::new(r"C:\Larp\bin\streamline");
+        let dlss = Path::new(r"C:\Larp\bin\dlss");
+        let paths = plugin_search_paths(sl, Some(dlss));
+        assert_eq!(paths.len(), 2);
+        assert!(same_path(&paths[0], sl));
+        assert!(same_path(&paths[1], dlss));
+    }
+
+    #[test]
+    fn plugin_search_paths_deduplicates_same_folder_and_omits_none() {
+        let sl = Path::new(r"C:\Larp\bin\streamline");
+        let sl_variant = Path::new(r"c:/larp/bin/streamline/");
+        assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
+        assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
 }
