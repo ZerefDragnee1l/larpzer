@@ -52,6 +52,16 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LARP_WHEEL_SCROLL_INVERT") },
     Start {
+        key: "controls",
+        store: Store::Menu,
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("mnk", "look.controls.mnk"),
+            ("pad", "look.controls.pad"),
+        ],
+        first: Some("LARP_CONTROLS"),
+    },
+    Start {
         key: "prompts",
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
@@ -193,7 +203,7 @@ pub fn set_by_menu(var: &'static str) {
 /// Whether changing start option `i` leaves a change waiting for restart.
 pub(super) fn pending(s: &State, i: usize) -> bool {
     let o = &STARTS[i];
-    if fixed(i) || matches!(o.key, "display_mode" | "graphics_preset") {
+    if fixed(i) || matches!(o.key, "controls" | "display_mode" | "graphics_preset") {
         return false;
     }
     s.menu
@@ -218,6 +228,16 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                 println!("settings       menu: controls.ini not written ({e})");
             }
         }
+    }
+    if o.key == "controls" {
+        let mode = crate::modules::gameinput::mouse::ControlsMode::parse(value)
+            .unwrap_or(crate::modules::gameinput::mouse::ControlsMode::Auto);
+        crate::modules::gameinput::mouse::set_controls_mode_live(mode);
+        println!(
+            "settings       menu: controls -> {} (live; button icons update on restart)",
+            name(o.values[to].1)
+        );
+        return;
     }
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.

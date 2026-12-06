@@ -804,10 +804,16 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
-/// The model folder (`LARP_DLSS_PATH`), where one is named: NGX looks for
-/// its models there after the program's own folder.
+/// The model folder (`LARP_DLSS_PATH`), or `dlss\` beside `larp.exe` if present:
+/// NGX looks for its models there after the program's own folder.
 pub(crate) fn model_folder() -> Option<String> {
-    folder_of(std::env::var("LARP_DLSS_PATH").ok())
+    folder_of(std::env::var("LARP_DLSS_PATH").ok()).or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("dlss")))
+            .filter(|d| d.is_dir())
+            .map(|d| d.display().to_string())
+    })
 }
 
 /// The folder a variable of the value `value` names: none where it is not
@@ -833,7 +839,13 @@ unsafe extern "C" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
     }
     // SAFETY: NGX passes a terminated string, valid for the call.
     let text = unsafe { std::ffi::CStr::from_ptr(message.cast()) };
-    tracing::debug!("NGX: the library says: {}", text.to_string_lossy().trim_end());
+    // This callback is registered only when LARP_DLSS_LOG=1. Keep it at INFO
+    // so an opt-in NGX capture is available in ordinary release builds too;
+    // the release logging cap intentionally filters DEBUG events.
+    tracing::info!(
+        "NGX: the library says: {}",
+        text.to_string_lossy().trim_end()
+    );
 }
 
 /// Which layout the core's parameter maps have: an integer and a float set
@@ -918,14 +930,8 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder (`LARP_DLSS_PATH` or `dlss\` beside `larp.exe`), searched after the program's own.
-    let model = model_folder().or_else(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("dlss")))
-            .filter(|d| d.is_dir())
-            .map(|d| d.display().to_string())
-    });
+    // The model's folder, searched after the program's own (or `dlss\` beside `larp.exe`).
+    let model = model_folder();
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
@@ -1697,6 +1703,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let bias_move = (bias_mask_on() && !reactive.is_null() && crate::resource::host_side(reactive).is_some())
             .then_some(reactive_state)
             .filter(|&s| s & crate::ffx::STATE_COMPUTE_READ == 0)

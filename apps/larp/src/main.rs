@@ -211,7 +211,7 @@ fn main() -> Result<()> {
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
-            if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
                 larp_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs)
@@ -333,6 +333,30 @@ mod tests {
                 assert!(scan.is_empty());
             }
             _ => panic!("expected Prewarm command"),
+        }
+    }
+}
+
+/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other LARP switches do.
+fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
+    value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod view_limit_tests {
+    use super::view_limit_from_env;
+
+    #[test]
+    fn view_limit_accepts_shell_whitespace() {
+        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
+    }
+
+    #[test]
+    fn view_limit_ignores_missing_or_invalid_values() {
+        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
+            assert_eq!(view_limit_from_env(value), None, "{value:?}");
         }
     }
 }

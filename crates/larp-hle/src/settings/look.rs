@@ -83,10 +83,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.controls",
         &[
+            ("look.section.input", &["+controls", "+prompts"]),
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+prompts", "+ds_triggers"]),
+            ("look.section.pad", &["+ds_triggers"]),
         ],
     ),
     (
@@ -693,7 +694,7 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if matches!(o.key, "display_mode" | "graphics_preset") {
+            let mut notes = if matches!(o.key, "controls" | "display_mode" | "graphics_preset") {
                 Vec::new()
             } else {
                 vec![t("look.console.next").to_owned()]
@@ -1688,6 +1689,16 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn controls_tab_includes_input_mode_and_prompts() {
+        let controls = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.controls")
+            .expect("controls tab");
+        assert!(controls.1.iter().any(|(_, items)| items.contains(&"+controls")));
+        assert!(controls.1.iter().any(|(_, items)| items.contains(&"+prompts")));
     }
 
     fn sample(ask_reset: bool) -> View {

@@ -199,14 +199,19 @@ pub(super) fn default_text() -> String {
     }
     // The layer's own keys (`super::LAYER_KEYS`), not in the menu.
     out.push_str(
-        "\n; The layer's own folders, read at the start. Not in the menu.\n\
+        "\n; Layer settings read at startup.\n\
          [layer]\n\
          \n\
          ; Pipeline cache folder. Where compiled pipelines (the driver's blobs) and the lists of the title's\n\
          ; pipelines are kept, in place of the `pipelines` folder of the cache. A path with `;` or `#` in it\n\
          ; cannot be written here (the variable takes any).\n\
          ; Values: default, a folder's path. Takes effect at the next start. LARP_PIPELINE_CACHE_DIR wins over it.\n\
-         pipeline_cache_dir = default\n",
+         pipeline_cache_dir = default\n\
+         \n\
+         ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
+         ; or more of installed system RAM and sufficient commit headroom.\n\
+         ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
+         keep_graphics_pipelines = default\n",
     );
     out
 }

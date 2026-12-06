@@ -116,6 +116,30 @@ fn await_persistence(store: &Store, blob: &[u8]) {
     }
 }
 
+#[test]
+fn resident_warmup_materializes_a_graphics_blob_that_default_warmup_skips() {
+    use super::super::make::Pending;
+
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let first_run = disk(&scratch.0, A);
+    assert!(!driver.request(&first_run, BLOB_A, true));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&first_run, BLOB_A);
+    drop(first_run);
+
+    let store = disk(&scratch.0, A);
+    let default = Pending::new(Vec::new(), None);
+    assert!(driver.request(&store, BLOB_A, default.needs_blob_only(false)));
+    driver.assert_calls(&[]);
+    assert!(default.release_if_unasked(false));
+
+    let resident = Pending::new(Vec::new(), None);
+    assert!(!driver.request(&store, BLOB_A, resident.needs_blob_only(true)));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    assert!(!resident.release_if_unasked(true));
+}
+
 fn a_b_a(identity_b: WindowsIdentity) {
     let scratch = Scratch::new();
     let driver = Driver::default();
@@ -281,30 +305,32 @@ fn wine_preserves_existing_blob_paths_and_reads() {
 }
 
 #[test]
-fn queue_budget_applies_backpressure_and_allows_single_oversized_entry() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn queue_budget_skips_without_blocking_when_full_and_allows_single_oversized_entry() {
+    use std::sync::atomic::Ordering;
 
-    let budget = Arc::new(QueueBudget::new(1024));
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let budget = QueueBudget::new(1024);
+
     // Single entry larger than budget succeeds when queue is empty.
-    budget.acquire(2048);
+    assert!(budget.try_acquire(2048));
     budget.release(2048);
+    assert_eq!(budget.used.load(Ordering::Acquire), 0);
 
-    // Fill 700 bytes; acquiring another 600 must block until 700 is released.
-    budget.acquire(700);
-    let acquired = Arc::new(AtomicBool::new(false));
-    let b2 = budget.clone();
-    let a2 = acquired.clone();
-    let handle = std::thread::spawn(move || {
-        b2.acquire(600);
-        a2.store(true, Ordering::Release);
-        b2.release(600);
-    });
-    std::thread::sleep(Duration::from_millis(30));
-    assert!(!acquired.load(Ordering::Acquire));
+    // Fill 700 bytes; acquiring or keeping another 600 must immediately return false without blocking.
+    assert!(budget.try_acquire(700));
+    assert!(!budget.try_acquire(600));
+    let oversized_for_remaining = Arc::<[u8]>::from(vec![0xAB; 600]);
+    assert!(!keep_with_budget(&store, &budget, PSO, oversized_for_remaining, false));
+    assert!(!store.pending.lock().unwrap().contains_key(PSO));
+    assert_eq!(budget.used.load(Ordering::Acquire), 700);
+
+    // Release 700 bytes -> capacity becomes available again.
     budget.release(700);
-    handle.join().unwrap();
-    assert!(acquired.load(Ordering::Acquire));
-    assert_eq!(*budget.used.lock().unwrap(), 0);
+    assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    assert!(budget.try_acquire(600));
+    budget.release(600);
+    assert_eq!(budget.used.load(Ordering::Acquire), 0);
 }
 
 #[test]

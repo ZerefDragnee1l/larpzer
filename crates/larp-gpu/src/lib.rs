@@ -50,9 +50,9 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
-pub mod mfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
+pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;

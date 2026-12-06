@@ -4,7 +4,7 @@
 //!   built-in native MFG unlocker (`2x`–`6x` on RTX 40 Ada / RTX 50 Blackwell) and also loads
 //!   an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) before the D3D12 device or
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
-//!   Streamline files exist on RTX 30/20-series GPUs).
+//!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
 //! - A `winmm.dll` proxy beside `larp.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
@@ -37,17 +37,22 @@ fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
-/// Whether MFG Unlocker is asked for: `LARP_MFG_UNLOCKER=1` (`true`/`on`) or
-/// `LARP_MFG_UNLOCKER_DLL`.
-fn mfg_asked() -> bool {
-    std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty())
-        || std::env::var("LARP_MFG_UNLOCKER")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+/// Whether an external MFG Unlocker DLL was loaded.
+#[allow(dead_code)]
+pub fn mfg_loaded() -> bool {
+    larp_hle::mfg::external_loaded()
 }
 
-/// Where MFG Unlocker's DLL is looked for, in order:
-/// `LARP_MFG_UNLOCKER_DLL` alone when set, else the `mfg` folders,
-/// falling back to a `winmm.dll` proxy beside `larp.exe`.
+/// Whether MFG Unlocker is asked for: `LARP_MFG_UNLOCKER=1`/`true`/`on` (the
+/// environment's, or the settings menu's start option) or
+/// `LARP_MFG_UNLOCKER_DLL`.
+fn mfg_asked() -> bool {
+    std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) || larp_hle::mfg::enabled()
+}
+
+/// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
+/// looked for, in order: `LARP_MFG_UNLOCKER_DLL` alone when set, else the
+/// `mfg` folders, falling back to a `winmm.dll` proxy beside `larp.exe`.
 fn mfg_candidates() -> Vec<PathBuf> {
     if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
         .filter(|v| !v.is_empty())

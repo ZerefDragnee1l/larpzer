@@ -23,7 +23,106 @@ const KEPT_STRIPES: usize = 64;
 struct MadeStripe(Mutex<()>);
 
 #[repr(align(64))]
-struct KeptStripe(Mutex<crate::host::FastMap<u32, ID3D12Resource>>);
+struct KeptStripe<T = ID3D12Resource>(Mutex<crate::host::FastMap<u32, T>>);
+
+/// Striped kept-resource map plus a lock-free dynamic-slot shadow bitmap whose
+/// bit updates and stripe-map writes are serialized under each slot's stripe mutex.
+struct KeptStore<T = ID3D12Resource> {
+    stripes: Box<[KeptStripe<T>]>,
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    dynamic_base: u32,
+    dynamic: u32,
+}
+
+impl<T> KeptStore<T> {
+    fn new(sampler: bool, dynamic_base: u32, dynamic: u32) -> Self {
+        Self {
+            stripes: if sampler {
+                Box::new([])
+            } else {
+                (0..KEPT_STRIPES)
+                    .map(|_| KeptStripe(Mutex::new(crate::host::FastMap::default())))
+                    .collect()
+            },
+            bits: if sampler {
+                Box::new([])
+            } else {
+                (0..(dynamic as usize).div_ceil(64))
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect()
+            },
+            dynamic_base,
+            dynamic,
+        }
+    }
+
+    fn stripe(&self, index: u32) -> Option<&KeptStripe<T>> {
+        (!self.stripes.is_empty()).then(|| &self.stripes[(index as usize) & (KEPT_STRIPES - 1)])
+    }
+
+    /// Must only be called while holding `self.stripe(index)`'s mutex so bitmap
+    /// state and stripe-map membership cannot diverge across concurrent updates.
+    fn set_dynamic_bit_locked(&self, index: u32, present: bool) {
+        if let Some(at) = index.checked_sub(self.dynamic_base).filter(|&at| at < self.dynamic)
+            && let Some(word) = self.bits.get((at as usize) >> 6)
+        {
+            let bit = 1u64 << (at & 63);
+            if present {
+                word.fetch_or(bit, std::sync::atomic::Ordering::Release);
+            } else {
+                word.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn keep(&self, index: u32, resource: Option<T>) -> Option<T> {
+        let stripe = self.stripe(index)?;
+        let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
+        match resource {
+            Some(res) => {
+                self.set_dynamic_bit_locked(index, true);
+                map.insert(index, res)
+            }
+            None => {
+                if map.is_empty() {
+                    return None;
+                }
+                self.set_dynamic_bit_locked(index, false);
+                map.remove(&index)
+            }
+        }
+    }
+
+    /// Clears and removes any kept dynamic entries in `[from, to)` (relative to
+    /// `dynamic_base`), serializing each bitmap clear inside its stripe lock.
+    fn release_dynamic_range(&self, from: usize, to: usize) -> Vec<T> {
+        if from >= to || self.stripes.is_empty() || self.bits.is_empty() {
+            return Vec::new();
+        }
+        let mut to_retire = Vec::new();
+        let first_word = from >> 6;
+        let last_word = (to - 1) >> 6;
+        for w in first_word..=last_word {
+            let lo = if w == first_word { from & 63 } else { 0 };
+            let hi = if w == last_word { ((to - 1) & 63) + 1 } else { 64 };
+            let mask = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
+            let mut rem = self.bits[w].load(std::sync::atomic::Ordering::Acquire) & mask;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let idx = self.dynamic_base + ((w << 6) | bit) as u32;
+                if let Some(stripe) = self.stripe(idx) {
+                    let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
+                    self.set_dynamic_bit_locked(idx, false);
+                    if let Some(old) = map.remove(&idx) {
+                        to_retire.push(old);
+                    }
+                }
+            }
+        }
+        to_retire
+    }
+}
 
 /// Compact tag for the null descriptor kind currently resident in a title slot
 /// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
@@ -98,11 +197,9 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    /// Stored sparsely across [`KEPT_STRIPES`] stripes (empty for sampler heaps).
-    kept: Box<[KeptStripe]>,
-    /// Lock-free 1-bit-per-dynamic-slot shadow of `kept` membership so
-    /// [`HostHeap::release`] skips locking stripes for slots that hold nothing.
-    dynamic_kept: Box<[std::sync::atomic::AtomicU64]>,
+    /// Stored sparsely across [`KEPT_STRIPES`] stripes (empty for sampler heaps),
+    /// paired with a dynamic-slot bitmap serialized inside each stripe lock.
+    kept: KeptStore<ID3D12Resource>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -595,20 +692,7 @@ impl HostHeap {
             view_null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
-            kept: if sampler {
-                Box::new([])
-            } else {
-                (0..KEPT_STRIPES)
-                    .map(|_| KeptStripe(Mutex::new(crate::host::FastMap::default())))
-                    .collect()
-            },
-            dynamic_kept: if sampler {
-                Box::new([])
-            } else {
-                (0..(dynamic as usize).div_ceil(64))
-                    .map(|_| std::sync::atomic::AtomicU64::new(0))
-                    .collect()
-            },
+            kept: KeptStore::new(sampler, dynamic_base, dynamic),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1285,27 +1369,14 @@ impl HostHeap {
         true
     }
 
-    fn kept_stripe(&self, index: u32) -> Option<&KeptStripe> {
-        (!self.kept.is_empty()).then(|| &self.kept[(index as usize) & (KEPT_STRIPES - 1)])
+    fn kept_stripe(&self, index: u32) -> Option<&KeptStripe<ID3D12Resource>> {
+        self.kept.stripe(index)
     }
 
     #[cfg(feature = "diagnostics")]
     fn kept_resource(&self, index: u32) -> Option<ID3D12Resource> {
         let stripe = self.kept_stripe(index)?;
         stripe.0.lock().unwrap_or_else(|e| e.into_inner()).get(&index).cloned()
-    }
-
-    fn set_dynamic_kept(&self, index: u32, present: bool) {
-        if let Some(at) = index.checked_sub(self.dynamic_base).filter(|&at| at < self.dynamic)
-            && let Some(word) = self.dynamic_kept.get((at as usize) >> 6)
-        {
-            let bit = 1u64 << (at & 63);
-            if present {
-                word.fetch_or(bit, std::sync::atomic::Ordering::Release);
-            } else {
-                word.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.
@@ -1487,6 +1558,9 @@ impl HostHeap {
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
+        // Retire kept resources before marking the dynamic slots free so no
+        // concurrent allocation can reuse a slot and race its cleanup.
+        let to_retire = self.kept.release_dynamic_range(at as usize, end);
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
@@ -1494,34 +1568,8 @@ impl HostHeap {
             slots.fill(false);
         }
         drop(guard);
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        let from = at as usize;
-        let to = end;
-        if from < to && !self.kept.is_empty() && !self.dynamic_kept.is_empty() {
-            let mut to_retire = Vec::new();
-            let first_word = from >> 6;
-            let last_word = (to - 1) >> 6;
-            for w in first_word..=last_word {
-                let lo = if w == first_word { from & 63 } else { 0 };
-                let hi = if w == last_word { ((to - 1) & 63) + 1 } else { 64 };
-                let mask = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
-                let mut rem = self.dynamic_kept[w].fetch_and(!mask, std::sync::atomic::Ordering::Acquire) & mask;
-                while rem != 0 {
-                    let bit = rem.trailing_zeros() as usize;
-                    rem &= rem - 1;
-                    let idx = self.dynamic_base + ((w << 6) | bit) as u32;
-                    if let Some(stripe) = self.kept_stripe(idx)
-                        && let Some(old) = stripe.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&idx)
-                    {
-                        to_retire.push(old);
-                    }
-                }
-            }
-            if !to_retire.is_empty() {
-                crate::host::retire_release(0, to_retire);
-            }
+        if !to_retire.is_empty() {
+            crate::host::retire_release(0, to_retire);
         }
     }
 
@@ -1556,10 +1604,11 @@ impl HostHeap {
             self.null_kind[index as usize].store(written_kind, std::sync::atomic::Ordering::Relaxed);
             if let Some(stripe) = self.kept_stripe(index) {
                 let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
-                if !map.is_empty()
-                    && let Some(old) = map.remove(&index)
-                {
-                    to_retire.push(old);
+                if !map.is_empty() {
+                    self.kept.set_dynamic_bit_locked(index, false);
+                    if let Some(old) = map.remove(&index) {
+                        to_retire.push(old);
+                    }
                 }
             }
             self.note_buffer(index, None);
@@ -1652,28 +1701,9 @@ impl HostHeap {
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
-        let Some(stripe) = self.kept_stripe(index) else {
-            return;
-        };
-        let old = {
-            let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
-            match resource {
-                Some(res) => {
-                    self.set_dynamic_kept(index, true);
-                    map.insert(index, res)
-                }
-                None => {
-                    if map.is_empty() {
-                        return;
-                    }
-                    self.set_dynamic_kept(index, false);
-                    map.remove(&index)
-                }
-            }
-        };
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = old {
+        if let Some(old) = self.kept.keep(index, resource) {
             crate::host::retire(old);
         }
     }
@@ -1695,7 +1725,7 @@ impl HostHeap {
             if map.get(&index).is_some_and(|k| k.as_raw() == resource.as_raw()) {
                 return;
             }
-            self.set_dynamic_kept(index, true);
+            self.kept.set_dynamic_bit_locked(index, true);
             map.insert(index, resource.clone())
         };
         // As in `keep`.
@@ -1975,7 +2005,7 @@ impl HostHeap {
                             use windows::core::Interface;
                             let mut first = Vec::new();
                             let mut n = 0;
-                            for stripe in self.kept.iter() {
+                            for stripe in self.kept.stripes.iter() {
                                 let map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
                                 for (&i, k) in map.iter() {
                                     if i != index && k.as_raw() == texture.as_raw() {
@@ -4321,6 +4351,62 @@ impl Drop for HostHeap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_dynamic_keep_and_release_preserves_stripe_and_bitmap_invariant() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        const BASE: u32 = 128;
+        const SLOTS: u32 = 128;
+        let store = Arc::new(KeptStore::<u64>::new(false, BASE, SLOTS));
+
+        let mut handles = Vec::new();
+        for t in 0..4u32 {
+            let s = Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..400u32 {
+                    let idx = BASE + ((t * 17 + iter * 7) % SLOTS);
+                    if iter % 3 == 0 {
+                        let _ = s.keep(idx, None);
+                    } else {
+                        let _ = s.keep(idx, Some(u64::from(idx)));
+                    }
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let s = Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..200u32 {
+                    let from = ((iter * 13) % (SLOTS - 16)) as usize;
+                    let retired = s.release_dynamic_range(from, from + 16);
+                    for v in retired {
+                        assert!(v >= u64::from(BASE) && v < u64::from(BASE + SLOTS));
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // After all threads quiesce, every dynamic slot's bitmap bit must exactly
+        // equal stripe-map membership, and no stale entries may survive release.
+        for at in 0..SLOTS {
+            let idx = BASE + at;
+            let bit = (store.bits[(at as usize) >> 6].load(Ordering::Acquire) >> (at & 63)) & 1 != 0;
+            let in_map = store.stripe(idx).unwrap().0.lock().unwrap().contains_key(&idx);
+            assert_eq!(bit, in_map, "bitmap/map mismatch at dynamic offset {at}");
+        }
+        let _ = store.release_dynamic_range(0, SLOTS as usize);
+        for word in store.bits.iter() {
+            assert_eq!(word.load(Ordering::Acquire), 0);
+        }
+        for stripe in store.stripes.iter() {
+            assert!(stripe.0.lock().unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn view_heap_probe_uses_only_the_installed_wide_variant_size() {

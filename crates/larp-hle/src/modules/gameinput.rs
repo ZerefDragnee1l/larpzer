@@ -187,6 +187,10 @@ fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
 
+pub(crate) fn maps_keys_active() -> bool {
+    maps_keys()
+}
+
 #[cfg(test)]
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
@@ -1675,6 +1679,10 @@ mod host {
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
+                if !HOST_PAD_USED.load(Ordering::Relaxed) && ps_pad.pressed() {
+                    HOST_PAD_USED.store(true, Ordering::Relaxed);
+                    tracing::debug!(slot, "input: first activity on a PlayStation host pad");
+                }
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);

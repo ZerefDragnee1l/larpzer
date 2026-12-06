@@ -476,7 +476,8 @@ fn available_dlss() -> Result<u32, String> {
     if let Some(note) = count_note(most, crate::dlss::model_folder().is_some(), dlssg_version) {
         tracing::info!("{note}");
     }
-    Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
+    crate::mfg::try_unlock_loaded_providers();
+    Ok(crate::mfg::effective_max_generated(most.unwrap_or(1)).clamp(1, MOST_GENERATED))
 }
 
 /// Where NGX looks for the model `nvngx_dlssg.dll`, as a message says it:
@@ -1802,6 +1803,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
         );
         return None;
     }
+    crate::mfg::try_unlock_loaded_providers();
     Some(NgxFeature { handle: handle as usize, params: params as usize })
 }
 

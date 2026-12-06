@@ -43,7 +43,9 @@ pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) 
 }
 
 pub use larp_gpu::pipeline::make::PrewarmReport;
-pub use larp_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_all_made};
+pub use larp_gpu::pipeline::{
+    configure_graphics_pipeline_residency, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
+};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;
@@ -62,7 +64,6 @@ pub fn prewarm_catalog(jobs: Option<usize>) -> Result<larp_gpu::pipeline::make::
 pub fn prewarm_shader(container: &[u8]) -> Result<bool, String> {
     larp_gpu::shader_cache::prewarm_shader(container)
 }
-
 /// Caps implicit swapchain sizing (used when no explicit resolution was requested)
 /// so a high-res UI overlay plane does not inflate a default Series S swapchain to 4K.
 pub fn set_default_present_cap(width: u32, height: u32) {

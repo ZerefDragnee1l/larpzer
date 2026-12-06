@@ -85,7 +85,7 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
                 && mem_size != 0xFFFF
                 && (2400..20000).contains(&rated)
                 && configured >= 1600
-                && configured + 200 < rated
+                && configured.saturating_add(200) < rated
             {
                 worst = Some(match worst {
                     Some((c, r)) if c <= configured => (c, r),
@@ -154,6 +154,14 @@ mod tests {
         table.extend_from_slice(&type17(0, 3200, 2133, &[]));
         table.extend_from_slice(&type17(0xFFFF, 3200, 2133, &[]));
         assert_eq!(parse_smbios_ram_below_rated(&table), None);
+    }
+
+    #[test]
+    fn ignores_out_of_range_configured_speeds_without_overflowing() {
+        for configured in [u16::MAX - 100, u16::MAX] {
+            let table = type17(16384, 3200, configured, &[]);
+            assert_eq!(parse_smbios_ram_below_rated(&table), None);
+        }
     }
 
     #[test]

@@ -42,9 +42,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -675,30 +675,37 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 /// Maximum queued pipeline blob bytes awaiting background disk write.
 const MAX_QUEUE_BYTES: usize = 64 << 20;
 
-/// Byte-bounded backpressure gate for the background blob writer queue.
+/// Non-blocking byte-bounded gate for the background blob writer queue.
 struct QueueBudget {
     limit: usize,
-    used: Mutex<usize>,
-    wake: Condvar,
+    used: AtomicUsize,
 }
 
 impl QueueBudget {
     const fn new(limit: usize) -> Self {
-        Self { limit, used: Mutex::new(0), wake: Condvar::new() }
+        Self { limit, used: AtomicUsize::new(0) }
     }
 
-    fn acquire(&self, bytes: usize) {
-        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        while *used > 0 && used.saturating_add(bytes) > self.limit {
-            used = self.wake.wait(used).unwrap_or_else(|e| e.into_inner());
+    fn try_acquire(&self, bytes: usize) -> bool {
+        let mut cur = self.used.load(Relaxed);
+        loop {
+            if cur > 0 && cur.saturating_add(bytes) > self.limit {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                cur,
+                cur.saturating_add(bytes),
+                std::sync::atomic::Ordering::AcqRel,
+                Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
-        *used = used.saturating_add(bytes);
     }
 
     fn release(&self, bytes: usize) {
-        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        *used = used.saturating_sub(bytes);
-        self.wake.notify_all();
+        self.used.fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -715,15 +722,21 @@ enum Job {
 
 /// Publishes the blob for this process and, when scoped, for later runs.
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    let _ = keep_with_budget(store, &WRITER_BUDGET, name, blob, replace);
+}
+
+fn keep_with_budget(store: &Store, budget: &QueueBudget, name: &str, blob: Arc<[u8]>, replace: bool) -> bool {
     let Some(dir) = &store.entries else {
         store.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned(), blob);
-        return;
+        return true;
     };
     if writer().is_none() {
-        return;
+        return false;
     }
     let bytes = blob.len();
-    WRITER_BUDGET.acquire(bytes);
+    if !budget.try_acquire(bytes) {
+        return false;
+    }
     let sent = {
         let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.insert(name.to_owned(), blob.clone());
@@ -742,8 +755,9 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         sent
     };
     if !sent {
-        WRITER_BUDGET.release(bytes);
+        budget.release(bytes);
     }
+    sent
 }
 
 /// The entries given to the writer and not written yet.
