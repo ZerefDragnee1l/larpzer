@@ -957,13 +957,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         let (copy, _) = crate::resource::host_side(r)?;
         Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
     };
+    const BEGIN_ONLY: u32 = 1;
+    if b.flags & BEGIN_ONLY != 0 {
+        return None;
+    }
     match b.kind {
         0 => {
-            // A split barrier's first half: its second half transitions.
-            const BEGIN_ONLY: u32 = 1;
-            if b.flags & BEGIN_ONLY != 0 {
-                return None;
-            }
             if crate::resource::host_side(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
                 crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
@@ -1040,9 +1039,23 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             }
         }
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // a UAV or UNORDERED_ACCESS barrier on one waits for shader writes
+        // before it; split BEGIN_ONLY barriers and non-UAV transitions do not.
+        const BEGIN_ONLY: u32 = 1;
+        const UNORDERED_ACCESS: u32 = 0x8;
         if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            if b.flags & BEGIN_ONLY != 0 || b.first.is_null() || crate::resource::buffer_bytes(b.first).is_none() {
+                return false;
+            }
+            match b.kind {
+                2 => true,
+                0 => {
+                    let before = (b.second >> 32) as u32;
+                    let after = b.last as u32;
+                    (before | after) & UNORDERED_ACCESS != 0
+                }
+                _ => false,
+            }
         }) {
             push_barrier(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]

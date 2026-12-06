@@ -47,6 +47,11 @@ pub fn toggle() {
     }
 }
 
+/// Whether the performance panel is currently open.
+pub(crate) fn shown() -> bool {
+    toggles() % 2 != 0
+}
+
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);

@@ -34,7 +34,7 @@
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
@@ -219,6 +219,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool over = fits[gi] == 0;
+#ifdef LARP_DIAGNOSTICS
     {
         // Diagnostics, budget words 5 and 6: the records whose counts
         // leave here other than the title wrote them (5), all (6).
@@ -236,6 +237,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedAdd(budget[5], 1u, noted);
         }
     }
+#endif
     if (rkind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -310,6 +312,13 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let owned;
+    let source = if cfg!(feature = "diagnostics") {
+        owned = format!("#define LARP_DIAGNOSTICS 1\n{source}");
+        owned.as_str()
+    } else {
+        source
+    };
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -322,7 +331,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,
             &mut code,
             Some(&mut errors),

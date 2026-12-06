@@ -13,7 +13,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
     DisplayConfigGetDeviceInfo,
 };
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1619,6 +1619,12 @@ fn presents_ahead_line() {
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time. Returns the card's busy share by this count, in percent.
 fn card_clock_line(frames: f64, ms: f64) -> f64 {
+    if !crate::overlay::perf::shown() {
+        for c in &CARD_CLOCK_US {
+            c.store(0, Ordering::Relaxed);
+        }
+        return f64::NAN;
+    }
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
@@ -2390,7 +2396,7 @@ pub(crate) fn compile(
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
 ) -> windows::core::Result<Vec<u8>> {
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -2404,7 +2410,7 @@ pub(crate) fn compile(
             None,
             entry,
             target,
-            0,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,
             &mut code,
             Some(&mut errors),
@@ -2755,6 +2761,7 @@ static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// What the clamp noted about the records it bounded (budget words 5 and
 /// 6, taken as [`MESH_GROUPS`] is): those whose counts it changed, and
 /// all.
+#[cfg(feature = "diagnostics")]
 static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether each list of a submission runs and is timed on its own, slow
@@ -6493,8 +6500,12 @@ impl Host {
         }
     }
 
-    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
+    /// The card's clock ([`CARD_CLOCK_US`]), only active when the performance
+    /// overlay is actually open (`crate::overlay::perf::shown()`).
     fn card_clock(&self) -> Option<&'static CardClock> {
+        if !crate::overlay::perf::shown() {
+            return None;
+        }
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
         let clock = CLOCK
@@ -7507,7 +7518,7 @@ impl Host {
     }
 
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
@@ -7523,7 +7534,7 @@ impl Host {
                 None,
                 windows::core::s!("main"),
                 windows::core::s!("cs_5_1"),
-                0,
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
                 0,
                 &mut code,
                 Some(&mut errors),
@@ -7579,7 +7590,7 @@ impl Host {
     /// [`CardInflight`] for `results` bytes of the compare's results; `None`
     /// (and the old fetch) if the shader or the memory cannot be had.
     fn make_card_inflight(&self, results: u64) -> Option<CardInflight> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let made = (|| -> windows::core::Result<CardInflight> {
             let mut code: Option<ID3DBlob> = None;
@@ -7594,7 +7605,7 @@ impl Host {
                     None,
                     windows::core::s!("main"),
                     windows::core::s!("cs_5_1"),
-                    0,
+                    D3DCOMPILE_OPTIMIZATION_LEVEL3,
                     0,
                     &mut code,
                     None,
@@ -10605,8 +10616,15 @@ impl HostList {
     /// `wanted`: moved there from the state the list has it in, its resting
     /// state where that holds the use. [`HostList::own_back`] brings it
     /// back before the list closes, so every list finds it resting.
-    fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let Some(rest) = copy.rest() else { return };
+    /// Returns the legacy transition barrier needed to use `copy` in `wanted`
+    /// without recording it yet, so callers can batch transitions into a single
+    /// `ResourceBarrier` call.
+    fn own_use_barrier(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<D3D12_RESOURCE_BARRIER> {
+        let rest = copy.rest()?;
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
         let from = {
@@ -10614,7 +10632,7 @@ impl HostList {
             let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
             let from = at.map_or(rest, |at| away[at].1);
             match at {
-                _ if from == to => return,
+                _ if from == to => return None,
                 Some(at) if to == rest => drop(away.swap_remove(at)),
                 Some(at) => away[at].1 = to,
                 None => {
@@ -10624,9 +10642,19 @@ impl HostList {
             }
             from
         };
-        let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        Some(transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32)))
+    }
+
+    /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
+    /// is about to be used in this list in a way that needs legacy state
+    /// `wanted`: moved there from the state the list has it in, its resting
+    /// state where that holds the use. [`HostList::own_back`] brings it
+    /// back before the list closes, so every list finds it resting.
+    fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        if let Some(barrier) = self.own_use_barrier(copy, wanted) {
+            // SAFETY: an open list and a live texture.
+            unsafe { self.list.ResourceBarrier(&[barrier]) };
+        }
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -10655,60 +10683,153 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
     }
 
-    /// Records the copy of the subresources `sub` of depth texture `depth`
-    /// into its colour twin (`colour`) or of the twin's into the depth
-    /// texture, the depth texture in the common layout
-    /// (`crate::barriers`); the twin from its resting state and back.
-    /// False, counted and said once, for a range of a depth texture with a
-    /// stencil plane: its planes' twins are copied whole.
-    fn twin_copy(
+    /// Records the batched copies for `items` between depth textures and their
+    /// colour twins (`colour` true: depth -> twin; false: twin -> depth),
+    /// returning the valid entries that were copied. Transitions for `twin.colour`
+    /// before and after the copies are batched into single `ResourceBarrier`
+    /// calls; when `!colour`, any `plane` transitions to `PIXEL_SHADER_RESOURCE`
+    /// are combined into the post-copy barrier batch.
+    fn twins_copy<'a>(
         &self,
-        depth: &std::sync::Arc<crate::resource::HostTexture>,
-        twin: &std::sync::Arc<crate::resource::Twin>,
-        sub: [u32; 6],
+        items: &[(&'a std::sync::Arc<crate::resource::HostTexture>, &'a std::sync::Arc<crate::resource::Twin>, [u32; 6])],
         colour: bool,
-    ) -> bool {
+    ) -> Vec<(&'a std::sync::Arc<crate::resource::HostTexture>, &'a std::sync::Arc<crate::resource::Twin>, [u32; 6])> {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() && sub != crate::barriers::WHOLE {
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::warn!(
-                    ?sub,
-                    "title barriers: one takes a range of a depth texture with a stencil plane into or out of \
-                     unordered access; the planes' twins are copied whole, and this one is not (said once; counted)"
-                );
-            });
-            return false;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+        let mut valid = Vec::with_capacity(items.len());
+        for &(depth, twin, sub) in items {
+            if twin.through.is_some() && sub != crate::barriers::WHOLE {
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        ?sub,
+                        "title barriers: one takes a range of a depth texture with a stencil plane into or out of \
+                         unordered access; the planes' twins are copied whole, and this one is not (said once; counted)"
+                    );
+                });
+                continue;
+            }
+            self.holds_twin(twin);
+            if !colour {
+                let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+                named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            }
+            valid.push((depth, twin, sub));
         }
-        self.holds_twin(twin);
-        if !colour {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+        if valid.is_empty() {
+            return valid;
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
-        self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        record_twin_copy(&self.list, depth, twin, sub, colour);
-        self.own_use(&twin.colour, UNORDERED_ACCESS);
-        true
+        let target_state = if colour { COPY_DEST } else { COPY_SOURCE };
+        let before: Vec<_> = valid
+            .iter()
+            .filter_map(|(_, twin, _)| self.own_use_barrier(&twin.colour, target_state))
+            .collect();
+        if !before.is_empty() {
+            // SAFETY: an open list and live textures.
+            unsafe { self.list.ResourceBarrier(&before) };
+        }
+        for &(depth, twin, sub) in &valid {
+            record_twin_copy(&self.list, depth, twin, sub, colour);
+        }
+        let mut after: Vec<_> = valid
+            .iter()
+            .filter_map(|(_, twin, _)| self.own_use_barrier(&twin.colour, UNORDERED_ACCESS))
+            .collect();
+        if !colour {
+            for (_, twin, _) in &valid {
+                if let Some(plane) = &twin.plane
+                    && let Some(b) = self.own_use_barrier(plane, PIXEL_SHADER_RESOURCE)
+                {
+                    after.push(b);
+                }
+            }
+        }
+        if !after.is_empty() {
+            // SAFETY: an open list and live textures.
+            unsafe { self.list.ResourceBarrier(&after) };
+        }
+        valid
+    }
+
+    /// Batched [`HostList::twin_in`].
+    pub(crate) fn twins_in(
+        &self,
+        items: &[(&std::sync::Arc<crate::resource::HostTexture>, &std::sync::Arc<crate::resource::Twin>, [u32; 6])],
+    ) {
+        let _valid = self.twins_copy(items, true);
+        #[cfg(feature = "diagnostics")]
+        if !_valid.is_empty() {
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, _valid.len() as u64);
+        }
     }
 
     /// Behind a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` into UNORDERED_ACCESS: its twin, which the
     /// shaders write and read from here, is given what the texture holds.
+    #[allow(dead_code)]
     pub(crate) fn twin_in(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
-        if self.twin_copy(depth, twin, sub, true) {
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
+        self.twins_in(&[(depth, twin, sub)]);
+    }
+
+    /// Batched [`HostList::twin_out`].
+    pub(crate) fn twins_out(
+        &self,
+        items: &[(&std::sync::Arc<crate::resource::HostTexture>, &std::sync::Arc<crate::resource::Twin>, [u32; 6])],
+    ) {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        let valid = self.twins_copy(items, false);
+        if valid.is_empty() {
+            return;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, valid.len() as u64);
+        let mut planes: Vec<(
+            &std::sync::Arc<crate::resource::HostTexture>,
+            &std::sync::Arc<crate::resource::HostTexture>,
+        )> = Vec::new();
+        for &(depth, twin, _) in &valid {
+            if let Some(plane) = &twin.plane
+                && !planes.iter().any(|&(d, _)| std::sync::Arc::ptr_eq(d, depth))
+            {
+                planes.push((depth, plane));
+            }
+        }
+        if planes.is_empty() {
+            return;
+        }
+        crate::query::outside(self, || {
+            let mut writes = Vec::with_capacity(planes.len());
+            let mut backs = Vec::with_capacity(planes.len());
+            for &(depth, _) in &planes {
+                let [write, back] = crate::barriers::depth_written(depth);
+                writes.push(write);
+                backs.push(back);
+            }
+            crate::barriers::record_textures(&self.list, &writes);
+            for &(depth, plane) in &planes {
+                record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            }
+            let restore: Vec<_> = planes
+                .iter()
+                .filter_map(|&(_, plane)| self.own_use_barrier(plane, UNORDERED_ACCESS))
+                .collect();
+            if !restore.is_empty() {
+                // SAFETY: an open list and live plane textures.
+                unsafe { self.list.ResourceBarrier(&restore) };
+            }
+            crate::barriers::record_textures(&self.list, &backs);
+        });
+        self.pass_state.store(true, Ordering::Relaxed);
     }
 
     /// Ahead of a barrier of the title's that takes the subresources `sub`
@@ -10719,29 +10840,14 @@ impl HostList {
     /// DEPTH_STENCIL_WRITE for it and back; the pass leaves the list with
     /// its own state, which the next draw or dispatch replaces with the
     /// title's before it sets anything ([`HostList::pass_state_left`]).
+    #[allow(dead_code)]
     pub(crate) fn twin_out(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
-        const UNORDERED_ACCESS: u32 = 0x8;
-        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        if !self.twin_copy(depth, twin, sub, false) {
-            return;
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
-        crate::query::outside(self, || {
-            let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(&self.list, &[write]);
-            self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
-            self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
-        });
-        self.pass_state.store(true, Ordering::Relaxed);
+        self.twins_out(&[(depth, twin, sub)]);
     }
 
     /// Before a draw or dispatch sets anything on the list: whether the
@@ -11371,6 +11477,7 @@ impl HostList {
                 if spent >= 1 << 27 {
                     BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
                 }
+                #[cfg(feature = "diagnostics")]
                 for (k, note) in CLAMP_NOTES.iter().enumerate() {
                     note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
                 }
@@ -12731,11 +12838,21 @@ fn buffers() -> u32 {
 /// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the swap chain was made with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+/// (used when `TEARING` is off and Streamline is not proxying the swap chain).
+static WAITABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    let mut flags = DXGI_SWAP_CHAIN_FLAG(0);
+    if TEARING.load(Ordering::Relaxed) {
+        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    }
+    if WAITABLE.load(Ordering::Relaxed) {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    }
+    flags
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -12743,8 +12860,25 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+struct WaitableHandle(HANDLE);
+
+impl Drop for WaitableHandle {
+    fn drop(&mut self) {
+        // SAFETY: owned waitable handle from `IDXGISwapChain2::GetFrameLatencyWaitableObject`.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+// SAFETY: DXGI waitable latency handle is kernel-synchronized across threads.
+unsafe impl Send for WaitableHandle {}
+// SAFETY: as above.
+unsafe impl Sync for WaitableHandle {}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    waitable: Option<std::sync::Arc<WaitableHandle>>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -12970,6 +13104,7 @@ impl Meter {
              {full} runs spent all of it (their later records ran empty)",
             spent as f64 * 100.0 / f64::from(1u32 << 27),
         );
+        #[cfg(feature = "diagnostics")]
         {
             let n = CLAMP_NOTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
             tracing::debug!(
@@ -13333,6 +13468,16 @@ impl Host {
                 );
             }
         }
+        // Wait on DXGI's waitable frame-latency handle cleanly outside locks before
+        // recording/submitting the present work to prevent a 3-frame hidden queue.
+        let waitable = {
+            let presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+            presenter.as_ref().and_then(|p| p.waitable.clone())
+        };
+        if let Some(waitable) = waitable {
+            // SAFETY: live waitable handle returned by `GetFrameLatencyWaitableObject`.
+            unsafe { WaitForSingleObject(waitable.0, 1000) };
+        }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -13430,8 +13575,10 @@ impl Host {
             let drawn = !whole || !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                list.ResourceBarrier(&[transition(&back, *state, next)]);
-                *state = next;
+                if *state != next {
+                    list.ResourceBarrier(&[transition(&back, *state, next)]);
+                    *state = next;
+                }
             };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -13456,19 +13603,19 @@ impl Host {
                     }
                 })
                 .flatten();
-            if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-            }
             // The layer's panel over the frame, if one shows.
-            let overlay =
-                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            let overlay = if crate::overlay::shown() {
+                crate::overlay::record(self, list, &back, &mut state, format, width, height)
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
@@ -13495,7 +13642,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], texture, over.is_empty());
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {
@@ -13537,8 +13684,10 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let allow_tearing = asked.is_ok() && tearing.as_bool();
+            TEARING.store(allow_tearing, Ordering::Relaxed);
+            WAITABLE.store(false, Ordering::Relaxed);
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -13557,20 +13706,46 @@ impl Host {
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            let create_direct = |desc: &DXGI_SWAP_CHAIN_DESC1| {
+                factory
+                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, desc, None, None)?
+                    .cast::<IDXGISwapChain3>()
+            };
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
                 }
-                Some(Err(e)) => {
-                    crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+                other => {
+                    if let Some(Err(e)) = other {
+                        crate::slfg::swap_chain_made(false, Some(&e));
+                    }
+                    if !allow_tearing && !crate::slfg::live() {
+                        WAITABLE.store(true, Ordering::Relaxed);
+                        desc.Flags = swap_chain_flags().0 as u32;
+                        match create_direct(&desc) {
+                            Ok(sc) => sc,
+                            Err(_) => {
+                                WAITABLE.store(false, Ordering::Relaxed);
+                                desc.Flags = swap_chain_flags().0 as u32;
+                                create_direct(&desc)?
+                            }
+                        }
+                    } else {
+                        create_direct(&desc)?
+                    }
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+            };
+            let waitable = if WAITABLE.load(Ordering::Relaxed) {
+                swap_chain.cast::<IDXGISwapChain2>().ok().and_then(|sc2| {
+                    if let Err(e) = sc2.SetMaximumFrameLatency(2) {
+                        tracing::warn!(error = %e, "swap chain: SetMaximumFrameLatency(2) failed");
+                    }
+                    let handle = sc2.GetFrameLatencyWaitableObject();
+                    (!handle.is_invalid() && !handle.0.is_null()).then(|| std::sync::Arc::new(WaitableHandle(handle)))
+                })
+            } else {
+                None
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -13616,11 +13791,13 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                waitable = waitable.is_some(),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                waitable,
                 width,
                 height,
                 format,

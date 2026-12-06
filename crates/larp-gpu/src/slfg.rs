@@ -621,6 +621,8 @@ struct State {
     generated: u32,
     /// The most the card generates, as DLSS-G said (0 not asked yet).
     most: u32,
+    /// Whether `BUFFER_HUDLESS_COLOR` was tagged on the last frame.
+    hudless_tagged: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
 }
@@ -634,10 +636,17 @@ static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
-/// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
-/// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+/// `size` (the back buffer's), and the title's primary presented texture `shown`
+/// (`allow_hudless`: no overlay planes over it): consumes the frame's hudless
+/// copy if any, tags Streamline resources (including `BUFFER_HUDLESS_COLOR`
+/// when available), sets constants, and switches DLSS-G as asked.
+pub(crate) fn before_present(
+    frame: u64,
+    size: [u32; 2],
+    shown: &ID3D12Resource,
+    allow_hudless: bool,
+) {
+    let hudless = crate::hudless::presented(shown).filter(|_| allow_hudless);
     if !live() {
         return;
     }
@@ -670,10 +679,44 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             }
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-            let tags = [
-                abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-                abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-            ];
+            let mut tags = Vec::with_capacity(3);
+            tags.push(abi::ResourceTag::new(
+                &mut depth,
+                abi::BUFFER_DEPTH,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(f.render),
+            ));
+            tags.push(abi::ResourceTag::new(
+                &mut vectors,
+                abi::BUFFER_MOTION_VECTORS,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(f.vectors_size),
+            ));
+            let mut hudless_res = hudless.as_ref().map(|h| {
+                // SAFETY: a live texture.
+                let desc = unsafe { h.GetDesc() };
+                (
+                    abi::Resource::texture(h.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32),
+                    [desc.Width as u32, desc.Height],
+                )
+            });
+            if let Some((res, extent)) = hudless_res.as_mut() {
+                tags.push(abi::ResourceTag::new(
+                    res,
+                    abi::BUFFER_HUDLESS_COLOR,
+                    abi::VALID_UNTIL_PRESENT,
+                    abi::Extent::sized(*extent),
+                ));
+                state.hudless_tagged = true;
+            } else if state.hudless_tagged {
+                tags.push(abi::ResourceTag::new(
+                    std::ptr::null_mut(),
+                    abi::BUFFER_HUDLESS_COLOR,
+                    abi::VALID_UNTIL_PRESENT,
+                    abi::Extent::sized(size),
+                ));
+                state.hudless_tagged = false;
+            }
             // SAFETY: tags of live textures of ours in their state of rest;
             // the lists that wrote them were submitted before this present.
             let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -692,6 +735,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
                 depth_inverted = constants.depth_inverted,
                 jitter = ?constants.jitter_offset,
                 mvec_scale = ?constants.mvec_scale,
+                hudless = hudless.is_some(),
                 "Streamline: the first frame with depth and motion vectors tagged"
             );
             code == 0
@@ -700,17 +744,18 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             if state.on {
                 // No upscaling this frame (a menu, a load): what was tagged
                 // may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
                     .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
                 // SAFETY: null tags.
                 unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+                state.hudless_tagged = false;
             }
             false
         }
     };
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
+        state.kept.push(Box::new((f.keep, hudless)));
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }

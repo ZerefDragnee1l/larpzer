@@ -99,7 +99,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -174,7 +174,7 @@ struct Ready {
 struct Copies {
     /// The pool, held for the process's life (the passes and binds use `gpu`): a reserved
     /// buffer mapped where its ranges lie ([`Range`]), or one made whole.
-    _pool: ID3D12Resource,
+    pool: ID3D12Resource,
     gpu: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
@@ -292,7 +292,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies { pool, gpu, triangles, copy, instances })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -2430,8 +2430,15 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         // SAFETY: an open list; both structures live while the list holds them.
+        let mut before = vec![uav_barrier(Some(&from_resource))];
+        if resource.as_raw() != from_resource.as_raw() {
+            before.push(uav_barrier(Some(&resource)));
+        }
+        if from_range.is_some() && range.is_some() {
+            before.push(uav_barrier(Some(&ready.copies.pool)));
+        }
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier()]);
+            l4.ResourceBarrier(&before);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if !shared_immutable
@@ -2454,7 +2461,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
         // SAFETY: an open list.
-        unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+        let mut after = vec![uav_barrier(Some(&resource))];
+        if from_range.is_some() && range.is_some() {
+            after.push(uav_barrier(Some(&ready.copies.pool)));
+        }
+        unsafe { l4.ResourceBarrier(&after) };
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -3183,7 +3194,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
             // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
+            l.list.ResourceBarrier(&[uav_barrier(Some(&ready.copies.pool))]);
             l.list.Dispatch(job.count.div_ceil(64).clamp(1, MOST_GROUPS), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3193,7 +3204,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         written.push(out);
     }
     if !written.is_empty() {
-        let mut barriers = vec![uav_barrier()];
+        let mut barriers = Vec::with_capacity(written.len() + usize::from(!tables.is_empty()));
+        if !tables.is_empty() {
+            barriers.push(uav_barrier(Some(&ready.copies.pool)));
+        }
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
@@ -3222,6 +3236,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let mut built_resources: Vec<ID3D12Resource> = Vec::new();
     {
         for (k, job) in jobs.iter_mut().enumerate() {
             let instances = tables.iter().find(|t| t.0 == k);
@@ -3371,6 +3386,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let raw_res = resource.as_raw();
+            if !built_resources.iter().any(|r| r.as_raw() == raw_res) {
+                built_resources.push(resource.clone());
+            }
             put(
                 m,
                 job.dest,
@@ -3467,15 +3486,21 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // One barrier for the builds and the copies of the positions: both read what shaders
-    // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
+    // Bottom-level builds and position copies may read skinned vertex buffers
+    // written earlier on this list by arbitrary title shaders (global).
+    // Top-level-only builds only read already-transitioned instance buffers.
+    let needs_global_before = !writes.is_empty() || jobs.iter().any(|j| !j.top);
+    let mut before = Vec::with_capacity(2);
+    if needs_global_before {
+        before.push(uav_barrier(None));
+    }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    if !before.is_empty() {
+        unsafe { l4.ResourceBarrier(&before) };
+    }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3499,7 +3524,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 .iter()
                 .any(|&(s, e)| s == cur_start || (s < cur_end && cur_start < e))
             {
-                l4.ResourceBarrier(&[uav_barrier()]);
+                let res = if at.is_err() { scratch.as_deref() } else { None };
+                l4.ResourceBarrier(&[uav_barrier(res)]);
                 active_scratch.clear();
             }
             active_scratch.push((cur_start, cur_end));
@@ -3510,7 +3536,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        let mut after: Vec<D3D12_RESOURCE_BARRIER> =
+            built_resources.iter().map(|r| uav_barrier(Some(r))).collect();
+        if let Some(s) = &scratch {
+            after.push(uav_barrier(Some(s)));
+        }
+        if !writes.is_empty() {
+            after.push(uav_barrier(Some(&ready.copies.pool)));
+        }
+        if !after.is_empty() {
+            l4.ResourceBarrier(&after);
+        }
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -3556,13 +3592,15 @@ fn give_sizes(
     if let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds.
         unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+            l.list.ResourceBarrier(&[transition(
+                &post.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
         }
         l.keep(&post.resource);
     }
+    let mut copied = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3602,11 +3640,13 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            copied = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if copied {
+        crate::barriers::wait(l, crate::barriers::Wait::CopyAfter);
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -3781,12 +3821,15 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     }
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+fn uav_barrier(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed pointer (or null for a global UAV barrier); never released by the barrier.
+                pResource: std::mem::ManuallyDrop::new(resource.map(|r| unsafe { std::mem::transmute_copy(r) })),
+            }),
         },
     }
 }
@@ -3836,7 +3879,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,
             &mut code,
             Some(&mut errors),

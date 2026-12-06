@@ -1107,8 +1107,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, resource, says)) in read.textures.iter().zip(&read.says) {
             list.stated(resource, &read.copies[at], texture.sub, texture.layout[1], says);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+        let twins_out: Vec<_> = read
+            .twins
+            .iter()
+            .filter(|t| !t.0)
+            .map(|(_, at, twin, sub)| (&read.copies[*at], twin, *sub))
+            .collect();
+        if !twins_out.is_empty() {
+            list.twins_out(&twins_out);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
@@ -1117,8 +1123,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
+        let twins_in: Vec<_> = read
+            .twins
+            .iter()
+            .filter(|t| t.0)
+            .map(|(_, at, twin, sub)| (&read.copies[*at], twin, *sub))
+            .collect();
+        if !twins_in.is_empty() {
+            list.twins_in(&twins_in);
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
@@ -1135,17 +1147,31 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    title_transitions(list, &[(resource, subresource, before, after)]);
+}
+
+/// Batched version of [`title_transition`]: records all `(resource, subresource, before, after)`
+/// legacy transitions in a single `title_groups` / `Barrier` call.
+pub(crate) fn title_transitions(list: &HostList, transitions: &[(usize, u32, u32, u32)]) {
+    if transitions.is_empty() {
+        return;
+    }
+    let records: Vec<TextureRecord> = transitions
+        .iter()
+        .map(|&(resource, subresource, before, after)| TextureRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout: [state_layout(before), state_layout(after)],
+            resource,
+            sub: [subresource, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        })
+        .collect();
+    for chunk in records.chunks(MOST_RECORDS as usize) {
+        let group = Group { kind: GROUP_TEXTURE, count: chunk.len() as u32, records: chunk.as_ptr().cast() };
+        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    }
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a

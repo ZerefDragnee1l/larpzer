@@ -118,6 +118,79 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     )
 }
 
+/// Thread-local high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`),
+/// falling back to `std::thread::sleep` if unsupported.
+struct WaitTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl WaitTimer {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: anonymous high-resolution timer with default security attributes.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(Self(handle))
+    }
+
+    fn wait(&self, duration: Duration) -> bool {
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+        // Negative 100 ns units = relative due time.
+        let ticks = i64::try_from((duration.as_nanos() / 100).max(1)).unwrap_or(i64::MAX);
+        let due = -ticks;
+        // SAFETY: `self.0` is a valid waitable timer handle and `due` lives through the call.
+        unsafe {
+            if SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            WaitForSingleObject(self.0, INFINITE) == 0
+        }
+    }
+}
+
+impl Drop for WaitTimer {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is owned by this wrapper.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// Sleeps until `duration` has elapsed using a thread-local high-resolution waitable timer
+/// plus a brief sub-0.5 ms spin tail so pacing is not quantized to 1–2 ms OS timer ticks.
+fn pace_sleep(duration: Duration) {
+    if duration.is_zero() {
+        return;
+    }
+    const SPIN_TAIL: Duration = Duration::from_micros(350);
+    let Some(deadline) = Instant::now().checked_add(duration) else {
+        std::thread::sleep(duration);
+        return;
+    };
+    let coarse = duration.saturating_sub(SPIN_TAIL);
+    if !coarse.is_zero() {
+        thread_local! {
+            static TIMER: Option<WaitTimer> = WaitTimer::new();
+        }
+        let waited = TIMER.with(|t| t.as_ref().is_some_and(|timer| timer.wait(coarse)));
+        if !waited {
+            let fallback = duration.saturating_sub(Duration::from_millis(1));
+            if !fallback.is_zero() {
+                std::thread::sleep(fallback);
+            }
+        }
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -154,10 +227,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        pace_sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        pace_sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -208,4 +281,17 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pace_sleep_handles_zero_and_short_duration() {
+        pace_sleep(Duration::ZERO);
+        let start = Instant::now();
+        pace_sleep(Duration::from_millis(1));
+        assert!(start.elapsed() >= Duration::from_micros(900));
+    }
 }
