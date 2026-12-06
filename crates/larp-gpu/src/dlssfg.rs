@@ -1,10 +1,10 @@
 //! Frame generation between the title's presented frames, by one of two
 //! generators: NVIDIA's DLSS frame generation, or AMD's FSR frame
 //! generation ([`crate::fsrfg`]). How many frames are generated to each of
-//! the title's (none, or one, two or three: 2x to 4x) and by which
+//! the title's (none, or one to five: 2x to 6x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`]: DLSS up to five, FSR one); off until
 //! asked. Unless one is named, DLSS generates where NGX offers frame
 //! generation, else FSR where AMD's runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
@@ -104,8 +104,8 @@ use crate::object::This;
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (a 6x rate).
+const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -292,6 +292,12 @@ pub fn status() -> String {
         said.push(' ');
         said.push_str(&larp_core::i18n::format("status.fg_most", &[&(most + 1)]));
     }
+    if generator == Generator::Dlss
+        && let Some(note) = crate::mfg::status_note()
+    {
+        said.push(' ');
+        said.push_str(&note);
+    }
     said
 }
 
@@ -432,7 +438,8 @@ fn available_dlss() -> Result<u32, String> {
              {init_result:?}; the model nvngx_dlssg.dll is looked for in the model folder LARP_DLSS_PATH)"
         ));
     }
-    Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
+    crate::mfg::try_unlock_loaded_providers();
+    Ok(crate::mfg::effective_max_generated(most.unwrap_or(1)).clamp(1, MOST_GENERATED))
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
@@ -1370,6 +1377,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
         );
         return None;
     }
+    crate::mfg::try_unlock_loaded_providers();
     Some(NgxFeature { handle: handle as usize, params: params as usize })
 }
 
@@ -2015,7 +2023,7 @@ pub(crate) fn report(frames: f64) {
 
 
 /// The frames asked to be generated to each of the title's (0 off, up to
-/// three), for Streamline's frame generation (`crate::slfg`), which says
+/// five), for Streamline's frame generation (`crate::slfg`), which says
 /// itself what the card gives.
 pub(crate) fn asked_count() -> u32 {
     asked()
