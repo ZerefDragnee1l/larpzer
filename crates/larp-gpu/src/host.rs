@@ -7041,16 +7041,17 @@ impl Host {
             }
         };
         let mut first_list: Option<Small> = None;
-        if opt && runs.len() > 1 {
+        if opt && runs.len() > 1 && !on_wine() {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
             if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+                let copy_access = D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE;
                 let global = D3D12_GLOBAL_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC_COPY,
                     SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+                    AccessBefore: copy_access,
+                    AccessAfter: copy_access,
                 };
                 let group = D3D12_BARRIER_GROUP {
                     Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -10299,8 +10300,31 @@ impl Host {
             }
             _ => resource,
         };
+        let fallback;
+        let desc = match (resource.is_none(), desc) {
+            (true, Some(d)) if d.Format.0 == 0 || d.ViewDimension == D3D12_RTV_DIMENSION_UNKNOWN => {
+                fallback = if d.ViewDimension == D3D12_RTV_DIMENSION_UNKNOWN {
+                    D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: if d.Format.0 == 0 {
+                            DXGI_FORMAT_R8G8B8A8_UNORM
+                        } else {
+                            d.Format
+                        },
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                        Anonymous: Default::default(),
+                    }
+                } else {
+                    D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        ..*d
+                    }
+                };
+                Some(&fallback)
+            }
+            _ => desc,
+        };
         // SAFETY: a slot of this thread's heap and a live resource, or none
-        // with a description (a typed null view).
+        // with a valid description (a typed null view).
         unsafe {
             let mut handle = self.target_views().0;
             handle.ptr += (slot * self.rtv_size) as usize;

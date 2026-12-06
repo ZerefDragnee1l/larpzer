@@ -463,19 +463,32 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     Ok(Layout { range, placement, heaps, places })
 }
 
+/// Normalizes the explicit resource alignment passed to `GetResourceAllocationInfo3`:
+/// vkd3d-proton rejects 4 KiB (`0x1000`) castable texture queries when 64 KiB (`0x10000`)
+/// is required, so under Wine sub-64 KiB explicit alignments fall back to `0` (default).
+fn castable_query_alignment(alignment: u64, on_wine: bool) -> u64 {
+    if on_wine && alignment != 0 && alignment < 65_536 {
+        0
+    } else {
+        alignment
+    }
+}
+
 /// The size and alignment of a texture of `desc` made castable to `casts`,
 /// where there are any and the host has the call that says.
 fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(u64, u64)> {
-    use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1, ID3D12Device12};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_MIP_REGION, D3D12_RESOURCE_ALLOCATION_INFO1, D3D12_RESOURCE_DESC1, ID3D12Device12,
+    };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
     if casts.is_empty() {
         return None;
     }
     let device: ID3D12Device12 = host.device.cast().ok()?;
-    let desc1 = D3D12_RESOURCE_DESC1 {
+    let mut desc1 = D3D12_RESOURCE_DESC1 {
         Dimension: desc.Dimension,
-        Alignment: desc.Alignment,
+        Alignment: castable_query_alignment(desc.Alignment, crate::host::on_wine()),
         Width: desc.Width,
         Height: desc.Height,
         DepthOrArraySize: desc.DepthOrArraySize,
@@ -488,8 +501,17 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
     };
     let formats: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
     let (count, list) = (formats.len() as u32, formats.as_ptr());
-    // SAFETY: one description, its one list of `count` formats.
-    let info = unsafe { device.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&list), None) };
+    let mut info1 = D3D12_RESOURCE_ALLOCATION_INFO1::default();
+    // SAFETY: one description, its one list of `count` formats, and a writable `info1`.
+    let mut info =
+        unsafe { device.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&list), Some(&mut info1)) };
+    if info.SizeInBytes == u64::MAX && desc1.Alignment != 0 {
+        desc1.Alignment = 0;
+        info1 = D3D12_RESOURCE_ALLOCATION_INFO1::default();
+        // SAFETY: retry with default alignment if the explicit alignment was rejected.
+        info =
+            unsafe { device.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&list), Some(&mut info1)) };
+    }
     (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment))
 }
 
@@ -517,4 +539,17 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::castable_query_alignment;
+
+    #[test]
+    fn castable_query_alignment_normalizes_4k_on_wine() {
+        assert_eq!(castable_query_alignment(0x1000, true), 0);
+        assert_eq!(castable_query_alignment(0x1_0000, true), 0x1_0000);
+        assert_eq!(castable_query_alignment(0, true), 0);
+        assert_eq!(castable_query_alignment(0x1000, false), 0x1000);
+    }
 }
