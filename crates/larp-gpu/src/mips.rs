@@ -1781,7 +1781,8 @@ impl Store {
             while self.drop_oldest(frame, started).is_some() {}
             return;
         };
-        let cap = (f.budget / 8).min(512 << 20);
+        // `LARP_KEPT_MIPS_MB`: override automatic kept cap (`min(budget / 8, 512 MiB)`).
+        let cap = kept_cap().unwrap_or_else(|| (f.budget / 8).min(512 << 20));
         while self.kept_bytes > cap {
             if self.drop_oldest(frame, started).is_none() {
                 break;
@@ -1818,6 +1819,40 @@ impl Store {
     }
 }
 
+/// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set (or
+/// not a number), as much as the card's budget leaves ([`Store::trim`]).
+fn kept_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
+        if let Some(bytes) = cap {
+            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
+        }
+        cap
+    })
+}
+
+fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
+    let mb: u64 = value?.trim().parse().ok()?;
+    Some(mb.min(1 << 20) << 20)
+}
+
+#[cfg(test)]
+mod kept_cap_tests {
+    use super::parse_kept_cap;
+
+    #[test]
+    fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
+        assert_eq!(parse_kept_cap(None), None);
+        assert_eq!(parse_kept_cap(Some("")), None);
+        assert_eq!(parse_kept_cap(Some("lots")), None);
+        assert_eq!(parse_kept_cap(Some("-1")), None);
+        assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
+        assert_eq!(parse_kept_cap(Some("0")), Some(0));
+        // Never overflows.
+        assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+}
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {

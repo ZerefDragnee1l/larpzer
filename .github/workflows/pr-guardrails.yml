@@ -1,10 +1,9 @@
-name: PR & Issue Guardrails
+name: PR Guardrails
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
-  issues:
-    types: [opened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -13,7 +12,7 @@ permissions:
 
 jobs:
   pr-guardrails:
-    if: github.event_name == 'pull_request_target'
+    if: github.event.workflow_run.event == 'pull_request'
     name: Auto-label Cache Impact, Size & Risk
     runs-on: ubuntu-latest
     steps:
@@ -22,7 +21,25 @@ jobs:
         with:
           script: |
             const { owner, repo } = context.repo;
-            const pr = context.payload.pull_request;
+            const run = context.payload.workflow_run;
+            let prNumber = run.pull_requests && run.pull_requests[0] ? run.pull_requests[0].number : null;
+
+            if (!prNumber && run.head_sha) {
+              const prs = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                per_page: 100,
+              });
+              const match = prs.find(p => p.head && p.head.sha === run.head_sha);
+              if (match) prNumber = match.number;
+            }
+            if (!prNumber) {
+              core.info('No open PR matched workflow_run; exiting cleanly.');
+              return;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
             const files = await github.paginate(github.rest.pulls.listFiles, {
               owner,
               repo,
@@ -64,10 +81,10 @@ jobs:
             }
 
             const notes = [];
-            if (touchesShader) notes.push('- **Cache impact:** modifies `larp-shader/` or `shaders/` — will trigger a **PARTIAL or FULL** shader/pipeline recompile.');
+            if (touchesShader) notes.push('- **Cache impact:** modifies `larp-shader/` or `shaders/` — will trigger a **PARTIAL or FULL** shader/pipeline recompile (target Milestone `v1.2.0`).');
             else notes.push('- **Cache impact:** `NONE` (no shader-translator or replacement-shader files modified).');
-            if (touchesBlobs) notes.push('- **Review gate:** modifies `pipeline/blobs*` — verify PR #376 adapter/driver/PIX scoping remains intact.');
-            if (touchesWorkflow) notes.push('- **Security gate:** modifies `.github/` workflows — requires repo admin review.');
+            if (touchesBlobs) notes.push('- **Review gate:** modifies `pipeline/blobs*` — requires admin review to preserve PR #376 scoping.');
+            if (touchesWorkflow) notes.push('- **Security gate:** modifies `.github/` workflows — requires admin review.');
             if (totalLines > 800) notes.push(`- **Large PR (${totalLines} lines across ${files.length} files):** please consider splitting into focused PRs for faster review and clean bisecting.`);
 
             const marker = '<!-- larp-pr-guardrails -->';
@@ -83,48 +100,4 @@ jobs:
               await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
             } else {
               await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body });
-            }
-
-  issue-triage:
-    if: github.event_name == 'issues'
-    name: Auto-label Channel & Request Missing Logs
-    runs-on: ubuntu-latest
-    steps:
-      - name: Auto-label and check for attached logs
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const issue = context.payload.issue;
-            const text = `${issue.title || ''}\n${issue.body || ''}`;
-            const labels = [];
-
-            if (/Windows \(AMD Radeon\)|-amd\b|\bRX\s*[679]\d{2,3}|\bRDNA\s*[234]/i.test(text)) labels.push('amd');
-            if (/Linux \/ SteamOS \/ Proton|\bproton\b|\bvkd3d\b|\bRADV\b|\bSteamOS\b/i.test(text)) labels.push('linux-proton');
-            if (/Windows \(NVIDIA\)|\bRTX\s*[2345]\d{2,3}/i.test(text)) labels.push('windows-nvidia');
-
-            const isBug = (issue.labels || []).some(l => l.name === 'bug') || /^\[Bug\]/i.test(issue.title || '');
-            const hasLog = /user-attachments\/files\/|\.log\b|\.zip\b|larp-logs-|```[\s\S]{80,}```/i.test(issue.body || '');
-
-            if (isBug && !hasLog) {
-              labels.push('needs-logs');
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number: issue.number,
-                body: [
-                  'Thanks for reporting! It looks like no log archive was attached yet.',
-                  '',
-                  'Please run `bin\\larp.exe zip-logs` (or grab `logs\\play.log` + `data\\<title_id>\\crashes.log`) and drag-and-drop it into a reply here so maintainers can diagnose this.',
-                  'If this is a GPU device-removed error (`0x887A0005` / `0x887A0006` / `-2005270523`), please run once with `LARP_D3D12_DRED=1` and attach that log.',
-                ].join('\n'),
-              });
-            }
-
-            if (labels.length) {
-              try {
-                await github.rest.issues.addLabels({ owner, repo, issue_number: issue.number, labels: [...new Set(labels)] });
-              } catch (e) {
-                core.info(`Label add skipped: ${e.message}`);
-              }
             }
