@@ -154,15 +154,7 @@ impl Pending {
         // object during warmup, including for a quad-mask variant. Graphics
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
-        let compute = self.computes();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
-        // A quad mask variant is kept once made, under the same commit
-        // guard as the drawn ones: the runs list a few hundred
-        // (`super::created::note_quad`) and make them while the title is
-        // held; released there, each was made again at its first draw, and
-        // drawn whole with its base pipeline until then ([`ready`]), which
-        // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        let (compute, keep_drawn, keep_quad) = self.residency();
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn;
         let warming = self.needs_blob_only(keep_resident);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -173,9 +165,7 @@ impl Pending {
                 {
                     record_warm_pair(key, blob_key);
                 }
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
+                notify_done();
                 return;
             }
             super::blobs::clear_last_blob();
@@ -229,6 +219,25 @@ impl Pending {
 
     pub(super) fn needs_blob_only(&self, keep_resident: bool) -> bool {
         !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
+    }
+
+    fn residency(&self) -> (bool, bool, bool) {
+        let compute = self.computes();
+        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        // A quad mask variant is kept once made, under the same commit
+        // guard as the drawn ones: the runs list a few hundred
+        // (`super::created::note_quad`) and make them while the title is
+        // held; released there, each was made again at its first draw, and
+        // drawn whole with its base pipeline until then ([`ready`]), which
+        // shows (dithered clouds flickering).
+        let keep_quad =
+            !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        (compute, keep_drawn, keep_quad)
+    }
+
+    fn wants_resident(&self) -> bool {
+        let (compute, keep_drawn, keep_quad) = self.residency();
+        compute || keep_quad || keep_graphics_pipelines() || keep_drawn
     }
 
     /// Whether it is a compute pipeline.
@@ -1359,9 +1368,9 @@ fn try_warm_skip(
     pending: &Pending,
     warm_map: &HashMap<[u8; 16], [u8; 16]>,
     on_disk: impl Fn(&[u8; 16]) -> bool,
-    wants_resident: impl Fn(&str) -> bool,
+    wants_resident: impl Fn(&Pending) -> bool,
 ) -> bool {
-    if pending.computes() || wants_resident(pending.key()) {
+    if pending.computes() || wants_resident(pending) {
         return false;
     }
     let skip = super::blobs::parse_hex_key(pending.key())
@@ -1374,7 +1383,7 @@ fn try_warm_skip(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_listed_entry<F: Fn(&[u8; 16]) -> bool, W: Fn(&str) -> bool>(
+fn build_listed_entry<F: Fn(&[u8; 16]) -> bool, W: Fn(&Pending) -> bool>(
     shaders: Vec<Arc<Shader>>,
     graphics: Option<Box<GraphicsState>>,
     quads: &HashSet<String>,
@@ -1517,7 +1526,10 @@ fn listed() {
         drop(stored);
         drop(shader_bytes);
 
-        let wants_resident = |key: &str| keep_graphics_pipelines() || keep_drawn_pipeline(key);
+        if !quads.is_empty() {
+            refresh_drawn_commit_guard();
+        }
+        let wants_resident = |p: &Pending| p.wants_resident();
         let build_chunk = |chunk: &[(&super::created::ListedRef<'_>, Vec<Arc<Shader>>)]| {
             let mut base_items = Vec::with_capacity(chunk.len());
             let mut variant_items = Vec::new();
@@ -2470,6 +2482,113 @@ mod tests {
         assert!(decode_warm_index(&corrupt, &fp).is_none());
     }
 
+    struct WarmListedFixture {
+        vs: Arc<Shader>,
+        ps: Arc<Shader>,
+        ms: Arc<Shader>,
+        cs: Arc<Shader>,
+        gfx_key: String,
+        gfx_quad_key: String,
+        mesh_key: String,
+        cs_key: String,
+        mesh_bk: [u8; 16],
+        quads: HashSet<String>,
+        pairs: HashMap<[u8; 16], [u8; 16]>,
+    }
+
+    impl WarmListedFixture {
+        fn new() -> Self {
+            let vs = super::super::shader("vertex", b"warm-test-vs");
+            let ps = super::super::shader("pixel", b"warm-test-ps");
+            let ms = super::super::shader("mesh", b"warm-test-ms");
+            let cs = super::super::shader("compute", b"warm-test-cs");
+
+            let sample_gfx = Arc::new(Pending::new(
+                vec![vs.clone(), ps.clone()],
+                Some(Box::new(GraphicsState::default())),
+            ));
+            let gfx_key = sample_gfx.key().to_owned();
+            let gfx_quad_key = Pending::quad_of(&sample_gfx).key().to_owned();
+            let mesh_key = Pending::new(
+                vec![ms.clone(), ps.clone()],
+                Some(Box::new(GraphicsState::default())),
+            )
+            .key()
+            .to_owned();
+            let cs_key = Pending::new(vec![cs.clone()], None).key().to_owned();
+
+            let mut quads = HashSet::new();
+            quads.insert(gfx_key.clone());
+
+            let gfx_pk = super::super::blobs::parse_hex_key(&gfx_key).unwrap();
+            let quad_pk = super::super::blobs::parse_hex_key(&gfx_quad_key).unwrap();
+            let mesh_pk = super::super::blobs::parse_hex_key(&mesh_key).unwrap();
+            let cs_pk = super::super::blobs::parse_hex_key(&cs_key).unwrap();
+
+            let mesh_bk = [0xC3u8; 16];
+            let mut pairs = HashMap::new();
+            pairs.insert(gfx_pk, [0xA1u8; 16]);
+            pairs.insert(quad_pk, [0xB2u8; 16]);
+            pairs.insert(mesh_pk, mesh_bk);
+            // Include compute in the map as well to verify compute pipelines are never warm-skipped.
+            pairs.insert(cs_pk, [0xD4u8; 16]);
+
+            Self {
+                vs,
+                ps,
+                ms,
+                cs,
+                gfx_key,
+                gfx_quad_key,
+                mesh_key,
+                cs_key,
+                mesh_bk,
+                quads,
+                pairs,
+            }
+        }
+
+        fn run_listed(
+            &self,
+            warm_map: &HashMap<[u8; 16], [u8; 16]>,
+            on_disk: &dyn Fn(&[u8; 16]) -> bool,
+            wants_resident: &dyn Fn(&Pending) -> bool,
+        ) -> (Vec<Arc<Pending>>, Vec<Arc<Pending>>, u64, HashMap<String, Arc<Pending>>) {
+            let mut base_items = Vec::new();
+            let mut variant_items = Vec::new();
+            let mut warm_skipped = 0u64;
+            for (shaders, graphics) in [
+                (
+                    vec![self.vs.clone(), self.ps.clone()],
+                    Some(Box::new(GraphicsState::default())),
+                ),
+                (
+                    vec![self.ms.clone(), self.ps.clone()],
+                    Some(Box::new(GraphicsState::default())),
+                ),
+                (vec![self.cs.clone()], None),
+            ] {
+                build_listed_entry(
+                    shaders,
+                    graphics,
+                    &self.quads,
+                    warm_map,
+                    &on_disk,
+                    &wants_resident,
+                    &mut base_items,
+                    &mut variant_items,
+                    &mut warm_skipped,
+                );
+            }
+            let mut shared_map = HashMap::new();
+            let (compute_queue, graphics_queue, _keys, planned_skipped, variants, queued_total) =
+                plan_listed_queues(vec![(base_items, variant_items, warm_skipped)], &mut shared_map);
+            assert_eq!(queued_total, 3);
+            assert_eq!(variants, 1);
+            (compute_queue, graphics_queue, planned_skipped, shared_map)
+        }
+    }
+
     #[test]
     fn warm_index_load_and_flush_fail_open_to_full_queue() {
         struct TempDir(std::path::PathBuf);
@@ -2487,135 +2606,66 @@ mod tests {
         std::fs::create_dir_all(&dir_guard.0).unwrap();
         let dir = &dir_guard.0;
 
-        let vs = super::super::shader("vertex", b"warm-test-vs");
-        let ps = super::super::shader("pixel", b"warm-test-ps");
-        let ms = super::super::shader("mesh", b"warm-test-ms");
-        let cs = super::super::shader("compute", b"warm-test-cs");
-
-        let mk_gfx = || {
-            (
-                vec![vs.clone(), ps.clone()],
-                Some(Box::new(GraphicsState::default())),
-            )
-        };
-        let mk_mesh = || {
-            (
-                vec![ms.clone(), ps.clone()],
-                Some(Box::new(GraphicsState::default())),
-            )
-        };
-        let mk_cs = || (vec![cs.clone()], None);
-
-        let sample_gfx = Pending::new(mk_gfx().0, mk_gfx().1);
-        let sample_gfx_arc = Arc::new(sample_gfx);
-        let gfx_key = sample_gfx_arc.key().to_owned();
-        let gfx_quad_key = Pending::quad_of(&sample_gfx_arc).key().to_owned();
-        let mesh_key = Pending::new(mk_mesh().0, mk_mesh().1).key().to_owned();
-        let cs_key = Pending::new(mk_cs().0, mk_cs().1).key().to_owned();
-
-        let mut quads = HashSet::new();
-        quads.insert(gfx_key.clone());
-
-        let gfx_pk = super::super::blobs::parse_hex_key(&gfx_key).unwrap();
-        let quad_pk = super::super::blobs::parse_hex_key(&gfx_quad_key).unwrap();
-        let mesh_pk = super::super::blobs::parse_hex_key(&mesh_key).unwrap();
-        let cs_pk = super::super::blobs::parse_hex_key(&cs_key).unwrap();
-
-        let gfx_bk = [0xA1u8; 16];
-        let quad_bk = [0xB2u8; 16];
-        let mesh_bk = [0xC3u8; 16];
-        let cs_bk = [0xD4u8; 16];
-
-        let mut pairs = HashMap::new();
-        pairs.insert(gfx_pk, gfx_bk);
-        pairs.insert(quad_pk, quad_bk);
-        pairs.insert(mesh_pk, mesh_bk);
-        // Include compute in the map as well to verify compute pipelines are never warm-skipped.
-        pairs.insert(cs_pk, cs_bk);
-
-        let run_listed = |warm_map: &HashMap<[u8; 16], [u8; 16]>,
-                          on_disk: &dyn Fn(&[u8; 16]) -> bool,
-                          wants_resident: &dyn Fn(&str) -> bool| {
-            let mut base_items = Vec::new();
-            let mut variant_items = Vec::new();
-            let mut warm_skipped = 0u64;
-            for (shaders, graphics) in [mk_gfx(), mk_mesh(), mk_cs()] {
-                build_listed_entry(
-                    shaders,
-                    graphics,
-                    &quads,
-                    warm_map,
-                    &on_disk,
-                    &wants_resident,
-                    &mut base_items,
-                    &mut variant_items,
-                    &mut warm_skipped,
-                );
-            }
-            let mut shared_map = HashMap::new();
-            let (compute_queue, graphics_queue, _keys, planned_skipped, variants, queued_total) =
-                plan_listed_queues(vec![(base_items, variant_items, warm_skipped)], &mut shared_map);
-            assert_eq!(queued_total, 3);
-            assert_eq!(variants, 1);
-            (compute_queue, graphics_queue, planned_skipped, shared_map)
-        };
-
+        let fx = WarmListedFixture::new();
         let fp = [0x42u8; 32];
         let other_fp = [0x99u8; 32];
         let index_path = dir.join(WARM_INDEX_FILE);
-        let no_resident = |_: &str| false;
+        let no_resident = |_: &Pending| false;
 
         // Case A: valid flush + load skips gfx/gfx_quad/mesh (never compute), and partial disk falls back only for missing blob.
-        write_warm_index(dir, &fp, &pairs).unwrap();
+        write_warm_index(dir, &fp, &fx.pairs).unwrap();
         let warm_map = load_warm_index(dir, &fp);
-        let (cq, gq, skipped, shared) = run_listed(&warm_map, &|_| true, &no_resident);
+        let (cq, gq, skipped, shared) = fx.run_listed(&warm_map, &|_| true, &no_resident);
         assert_eq!(skipped, 3);
         assert!(gq.is_empty());
         assert_eq!(cq.len(), 1);
-        assert_eq!(cq[0].key(), cs_key);
-        assert!(shared[&gfx_key].warmed.load(Ordering::Relaxed));
-        assert!(shared[&gfx_quad_key].warmed.load(Ordering::Relaxed));
-        assert!(shared[&mesh_key].warmed.load(Ordering::Relaxed));
-        assert!(!shared[&cs_key].warmed.load(Ordering::Relaxed));
+        assert_eq!(cq[0].key(), fx.cs_key);
+        assert!(shared[&fx.gfx_key].warmed.load(Ordering::Relaxed));
+        assert!(shared[&fx.gfx_quad_key].warmed.load(Ordering::Relaxed));
+        assert!(shared[&fx.mesh_key].warmed.load(Ordering::Relaxed));
+        assert!(!shared[&fx.cs_key].warmed.load(Ordering::Relaxed));
 
         // Residency exemption (@ambrosia-works / @christopear): both base and quad hit on disk,
         // marking only one wanted queues that one for live materialization while skipping the other;
         // swapping which is wanted swaps which is queued; keep_graphics_pipelines queues all.
-        let (cq_b, gq_b, skipped_b, shared_b) = run_listed(&warm_map, &|_| true, &|k| k == gfx_key);
+        let (cq_b, gq_b, skipped_b, shared_b) =
+            fx.run_listed(&warm_map, &|_| true, &|p: &Pending| p.key() == fx.gfx_key);
         assert_eq!(skipped_b, 2);
         assert_eq!(cq_b.len(), 1);
         assert_eq!(gq_b.len(), 1);
-        assert_eq!(gq_b[0].key(), gfx_key);
-        assert!(!shared_b[&gfx_key].warmed.load(Ordering::Relaxed));
-        assert!(shared_b[&gfx_quad_key].warmed.load(Ordering::Relaxed));
+        assert_eq!(gq_b[0].key(), fx.gfx_key);
+        assert!(!shared_b[&fx.gfx_key].warmed.load(Ordering::Relaxed));
+        assert!(shared_b[&fx.gfx_quad_key].warmed.load(Ordering::Relaxed));
 
-        let (cq_q, gq_q, skipped_q, shared_q) = run_listed(&warm_map, &|_| true, &|k| k == gfx_quad_key);
+        let (cq_q, gq_q, skipped_q, shared_q) =
+            fx.run_listed(&warm_map, &|_| true, &|p: &Pending| p.key() == fx.gfx_quad_key);
         assert_eq!(skipped_q, 2);
         assert_eq!(cq_q.len(), 1);
         assert_eq!(gq_q.len(), 1);
-        assert_eq!(gq_q[0].key(), gfx_quad_key);
-        assert!(shared_q[&gfx_key].warmed.load(Ordering::Relaxed));
-        assert!(!shared_q[&gfx_quad_key].warmed.load(Ordering::Relaxed));
+        assert_eq!(gq_q[0].key(), fx.gfx_quad_key);
+        assert!(shared_q[&fx.gfx_key].warmed.load(Ordering::Relaxed));
+        assert!(!shared_q[&fx.gfx_quad_key].warmed.load(Ordering::Relaxed));
 
-        let (_cq_all, gq_all, skipped_all, _shared_all) = run_listed(&warm_map, &|_| true, &|_| true);
+        let (_cq_all, gq_all, skipped_all, _shared_all) =
+            fx.run_listed(&warm_map, &|_| true, &|_: &Pending| true);
         assert_eq!(skipped_all, 0);
         assert_eq!(gq_all.len(), 3);
 
         let (cq_partial, gq_partial, skipped_partial, shared_partial) =
-            run_listed(&warm_map, &|bk| *bk != mesh_bk, &no_resident);
+            fx.run_listed(&warm_map, &|bk| *bk != fx.mesh_bk, &no_resident);
         assert_eq!(skipped_partial, 2);
         assert_eq!(cq_partial.len(), 1);
         assert_eq!(gq_partial.len(), 1);
-        assert_eq!(gq_partial[0].key(), mesh_key);
-        assert!(!shared_partial[&mesh_key].warmed.load(Ordering::Relaxed));
+        assert_eq!(gq_partial[0].key(), fx.mesh_key);
+        assert!(!shared_partial[&fx.mesh_key].warmed.load(Ordering::Relaxed));
 
         let assert_full_fallback = |warm_map: &HashMap<[u8; 16], [u8; 16]>| {
             assert!(warm_map.is_empty());
-            let (cq, gq, skipped, shared) = run_listed(warm_map, &|_| true, &no_resident);
+            let (cq, gq, skipped, shared) = fx.run_listed(warm_map, &|_| true, &no_resident);
             assert_eq!(skipped, 0);
             assert_eq!(gq.len(), 3);
             assert_eq!(cq.len(), 1);
-            for k in [&gfx_key, &gfx_quad_key, &mesh_key, &cs_key] {
+            for k in [&fx.gfx_key, &fx.gfx_quad_key, &fx.mesh_key, &fx.cs_key] {
                 assert!(!shared[k].warmed.load(Ordering::Relaxed));
             }
         };
@@ -2625,7 +2675,7 @@ mod tests {
         assert_full_fallback(&load_warm_index(dir, &fp));
 
         // Case C: truncated blobs-index.bin fails open to the full legacy queue.
-        let valid_bytes = encode_warm_index(&fp, &pairs);
+        let valid_bytes = encode_warm_index(&fp, &fx.pairs);
         std::fs::write(&index_path, &valid_bytes[..valid_bytes.len() / 2]).unwrap();
         assert_full_fallback(&load_warm_index(dir, &fp));
 
@@ -2641,13 +2691,47 @@ mod tests {
 
         // Case F: flushing overwrites corrupt blobs-index.bin cleanly and leaves no .tmp behind.
         std::fs::write(&index_path, b"corrupt-blobs-index").unwrap();
-        write_warm_index(dir, &fp, &pairs).unwrap();
-        assert_eq!(load_warm_index(dir, &fp), pairs);
+        write_warm_index(dir, &fp, &fx.pairs).unwrap();
+        assert_eq!(load_warm_index(dir, &fp), fx.pairs);
         let leftover_tmp = std::fs::read_dir(dir)
             .unwrap()
             .flatten()
             .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
         assert!(!leftover_tmp);
+    }
+
+    #[test]
+    fn warm_index_keeps_quad_variants_resident_unless_commit_low() {
+        let fx = WarmListedFixture::new();
+
+        // While Windows commit headroom holds, quad mask variants stay queued for live
+        // materialization alongside compute (#1640) while ordinary graphics/mesh are skipped.
+        let (cq, gq, skipped, shared) = fx.run_listed(
+            &fx.pairs,
+            &|_| true,
+            &|p: &Pending| keeps_quad_variant(p.base.is_some(), false),
+        );
+        assert_eq!(skipped, 2);
+        assert_eq!(cq.len(), 1);
+        assert_eq!(cq[0].key(), fx.cs_key);
+        assert_eq!(gq.len(), 1);
+        assert_eq!(gq[0].key(), fx.gfx_quad_key);
+        assert!(shared[&fx.gfx_key].warmed.load(Ordering::Relaxed));
+        assert!(shared[&fx.mesh_key].warmed.load(Ordering::Relaxed));
+        assert!(!shared[&fx.gfx_quad_key].warmed.load(Ordering::Relaxed));
+        assert!(!shared[&fx.cs_key].warmed.load(Ordering::Relaxed));
+
+        // When commit headroom drops below the floor, quad mask variants follow the guard
+        // and may be warm-skipped just like normal graphics pipelines.
+        let (cq_low, gq_low, skipped_low, shared_low) = fx.run_listed(
+            &fx.pairs,
+            &|_| true,
+            &|p: &Pending| keeps_quad_variant(p.base.is_some(), true),
+        );
+        assert_eq!(skipped_low, 3);
+        assert_eq!(cq_low.len(), 1);
+        assert!(gq_low.is_empty());
+        assert!(shared_low[&fx.gfx_quad_key].warmed.load(Ordering::Relaxed));
     }
 
     #[test]
