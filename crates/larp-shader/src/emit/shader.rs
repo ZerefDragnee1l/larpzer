@@ -1282,6 +1282,15 @@ mod tests {
         let c_in = s.m.i32(7);
         let r_in = s.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cbv, c_in]);
 
+        let c_max = s.m.i32(0x0FFF);
+        let r_max = s.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cbv, c_max]);
+
+        let c_edge = s.m.i32(4096);
+        let r_edge = s.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cbv, c_edge]);
+
+        let c_wrap = s.m.i32(u32::MAX);
+        let r_wrap = s.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cbv, c_wrap]);
+
         let c_oob = s.m.i32(5000);
         let r_oob = s.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cbv, c_oob]);
 
@@ -1291,12 +1300,21 @@ mod tests {
 
         let effects = s.m.effects();
         assert_eq!(s.m.inst_effect(&effects, r_in), Effect::Pure);
+        assert_eq!(s.m.inst_effect(&effects, r_max), Effect::Pure);
+        assert_eq!(s.m.inst_effect(&effects, r_edge), Effect::Pure);
+        assert_eq!(s.m.inst_effect(&effects, r_wrap), Effect::Pure);
         assert_eq!(s.m.inst_effect(&effects, r_oob), Effect::Pure);
         assert_eq!(s.m.inst_effect(&effects, r_dyn), Effect::Pure);
 
         // Constant rows are clamped directly to 0x0FFF without emitting a binary.i32 clamp.
         let (_, in_args) = s.m.call_info(r_in).expect("r_in is a call");
         assert_eq!(s.m.int_k_val(in_args[2]), Some(7));
+        let (_, max_args) = s.m.call_info(r_max).expect("r_max is a call");
+        assert_eq!(s.m.int_k_val(max_args[2]), Some(4095));
+        let (_, edge_args) = s.m.call_info(r_edge).expect("r_edge is a call");
+        assert_eq!(s.m.int_k_val(edge_args[2]), Some(4095));
+        let (_, wrap_args) = s.m.call_info(r_wrap).expect("r_wrap is a call");
+        assert_eq!(s.m.int_k_val(wrap_args[2]), Some(4095));
         let (_, oob_args) = s.m.call_info(r_oob).expect("r_oob is a call");
         assert_eq!(s.m.int_k_val(oob_args[2]), Some(4095));
 
@@ -1343,6 +1361,13 @@ mod tests {
         let c2 = opt_shader.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, opt_shader.t.cbuf_ret, 59, &[cbv, seven]);
         emit_sink(&mut opt_shader, c2);
 
+        let oob = opt_shader.m.i32(5000);
+        let max_row = opt_shader.m.i32(4095);
+        let o1 = opt_shader.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, opt_shader.t.cbuf_ret, 59, &[cbv, oob]);
+        emit_sink(&mut opt_shader, o1);
+        let o2 = opt_shader.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, opt_shader.t.cbuf_ret, 59, &[cbv, max_row]);
+        emit_sink(&mut opt_shader, o2);
+
         let d1 = opt_shader.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, opt_shader.t.cbuf_ret, 59, &[cbv, dyn_idx]);
         emit_sink(&mut opt_shader, d1);
         let d2 = opt_shader.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, opt_shader.t.cbuf_ret, 59, &[cbv, dyn_idx]);
@@ -1351,9 +1376,10 @@ mod tests {
 
         opt_shader.m.optimise(opt::MODULE);
         let calls: Vec<_> = opt_shader.m.cbuffer_load_rows(b);
-        assert_eq!(calls.len(), 2, "both constant and clamped dynamic CBV pairs merge to 1 each: {calls:?}");
+        assert_eq!(calls.len(), 3, "constant, clamped-constant, and dynamic CBV pairs merge to 1 each: {calls:?}");
         assert_eq!(calls[0], Some(7));
-        assert_eq!(calls[1], None);
+        assert_eq!(calls[1], Some(4095));
+        assert_eq!(calls[2], None);
     }
 
     fn slow_op(

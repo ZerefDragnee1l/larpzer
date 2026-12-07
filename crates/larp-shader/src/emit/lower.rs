@@ -15596,7 +15596,9 @@ mod tests {
         assert_eq!(emitted_wave_size(false, false, 0, true, 64, 128), None);
 
         // Groups not a multiple of 64 (or <= 32) or lowered as Wave32 do not keep Wave64 annotation.
+        assert_eq!(emitted_wave_size(false, false, 16, false, 64, 0), None);
         assert_eq!(emitted_wave_size(false, false, 16, false, 64, 32), None);
+        assert_eq!(emitted_wave_size(false, false, 16, false, 64, 96), None);
         assert_eq!(emitted_wave_size(false, false, 16, false, 32, 128), None);
 
         // Single-wave LDS or console_lanes paths still annotate on both hosts.
