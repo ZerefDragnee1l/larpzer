@@ -1860,4 +1860,41 @@ mod tests {
         let rg = r.given(rmask, rreach);
         assert_eq!(r.assume(rg, rreach), rvcc);
     }
+
+    #[test]
+    fn mask_at_simplifies_v_cndmask_against_block_reach() {
+        let code: Vec<u8> = [
+            0x7C00_0000 | (0xD2 << 17) | 128,
+            0xBF88_0000 | 2,
+            0x7C00_0000 | (0xC2 << 17) | (1 << 9) | 129,
+            (0x01 << 25) | (2 << 17) | (1 << 9) | 256,
+            0xBF81_0000,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let p = crate::ir::build(&code, false, 4).expect("ir::build");
+        let st = structure(&p).expect("structure");
+        let (block, vcc) = p
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, blk)| {
+                blk.insts
+                    .iter()
+                    .find(|i| i.name() == "v_cndmask_b32")
+                    .and_then(|_| {
+                        blk.insts
+                            .iter()
+                            .find_map(|i| i.write(Reg::S(crate::ir::VCC)))
+                            .map(|v| (b, v))
+                    })
+            })
+            .expect("v_cndmask_b32 block and vcc");
+        let raw = st.masks[&vcc];
+        let simplified = st.mask_in(block, vcc).expect("mask_in");
+        assert_ne!(simplified, raw);
+        assert_eq!(st.bools.support(raw).len(), 2);
+        assert_eq!(st.bools.support(simplified), vec![Atom::Lane(vcc)]);
+    }
 }
