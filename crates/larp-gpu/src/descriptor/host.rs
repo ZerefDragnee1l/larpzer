@@ -701,6 +701,16 @@ fn null_fill_block_size(total: u32) -> u32 {
     total.min(1 << 16)
 }
 
+/// Lock-free read of the `is_buffer` atomic bitset (paired with `Release`
+/// updates under `self.buffers` in `note_buffer`).
+#[inline]
+fn is_buffer_slot_set(bits: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
+    let word = (index as usize) >> 6;
+    let bit = 1u64 << (index & 63);
+    bits.get(word)
+        .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+}
+
 /// A plain point sampler at `at`.
 fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
@@ -1418,6 +1428,12 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
+        if self.sampler {
+            return;
+        }
+        if crate::perf_flags::opt_view_mirror() && !is_buffer_slot_set(&self.is_buffer, index) {
+            return;
+        }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
@@ -1469,25 +1485,23 @@ impl HostHeap {
         let bit = 1u64 << (index & 63);
         if opt
             && stride.is_none()
-            && self
-                .is_buffer
-                .get(word)
-                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0)
+            && !is_buffer_slot_set(&self.is_buffer, index)
         {
             return;
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-            }
             buffers.insert(index);
+            if let Some(w) = self.is_buffer.get(word) {
+                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
+            }
             true
         } else {
+            let removed = buffers.remove(&index);
             if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+                w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
             }
-            buffers.remove(&index)
+            removed
         };
         if was {
             self.changed
@@ -5807,6 +5821,78 @@ mod tests {
         // Only dropping the final handle releases the backing buffer.
         drop(stage_side);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+    #[test]
+    fn is_buffer_slot_set_tracks_bitset_and_bounds() {
+        let bits: Vec<std::sync::atomic::AtomicU64> =
+            (0..4).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        assert!(!is_buffer_slot_set(&bits, 0));
+        assert!(!is_buffer_slot_set(&bits, 65));
+        assert!(!is_buffer_slot_set(&bits, 500));
+
+        bits[1].fetch_or(1u64 << 1, std::sync::atomic::Ordering::Release);
+        assert!(is_buffer_slot_set(&bits, 65));
+        assert!(!is_buffer_slot_set(&bits, 64));
+
+        bits[1].fetch_and(!(1u64 << 1), std::sync::atomic::Ordering::Release);
+        assert!(!is_buffer_slot_set(&bits, 65));
+    }
+
+    #[test]
+    #[ignore = "local CPU microbenchmark; run explicitly with --release"]
+    fn bench_buffer_slot_freed_bitset_vs_mutex() {
+        use std::sync::atomic::AtomicU64;
+        const SLOTS: usize = 65_536;
+        const OPS_PER_THREAD: usize = 200_000;
+        const THREADS: usize = 8;
+
+        let buffers = Mutex::new(std::collections::BTreeSet::<u32>::new());
+        let is_buffer: Vec<AtomicU64> = (0..SLOTS.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+        {
+            let mut guard = buffers.lock().unwrap();
+            for s in (0..SLOTS as u32).step_by(16) {
+                guard.insert(s);
+                is_buffer[(s as usize) >> 6].fetch_or(1u64 << (s & 63), std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        let run_bench = |use_bitset: bool| -> std::time::Duration {
+            let barrier = std::sync::Barrier::new(THREADS);
+            let started = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for t in 0..THREADS {
+                    let b = &barrier;
+                    let bufs = &buffers;
+                    let bits = &is_buffer;
+                    scope.spawn(move || {
+                        b.wait();
+                        let mut hits = 0usize;
+                        for i in 0..OPS_PER_THREAD {
+                            // ~94% non-buffer slots (texture views freed), matching game heaps.
+                            let slot = (((i * 7 + t * 13) % (SLOTS - 1)) + 1) as u32;
+                            if use_bitset && !is_buffer_slot_set(bits, slot) {
+                                continue;
+                            }
+                            if bufs.lock().unwrap().contains(&slot) {
+                                hits += 1;
+                            }
+                        }
+                        std::hint::black_box(hits);
+                    });
+                }
+            });
+            started.elapsed()
+        };
+
+        let before = run_bench(false);
+        let after = run_bench(true);
+        println!(
+            "buffer_slot_freed 8-thread contention ({} ops): mutex_only={:.2}ms bitset_fastpath={:.2}ms ({:.1}x faster)",
+            THREADS * OPS_PER_THREAD,
+            before.as_secs_f64() * 1000.0,
+            after.as_secs_f64() * 1000.0,
+            before.as_secs_f64() / after.as_secs_f64().max(1e-9),
+        );
     }
 }
 
