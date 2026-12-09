@@ -236,7 +236,8 @@ fn blobs_switch(value: Option<&str>) -> bool {
     !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
-/// Builds a byte slice from a raw blob pointer/length pair, returning empty on null/zero.
+/// Builds a byte slice from a raw blob pointer and length: empty when `ptr` is null, `len` is
+/// 0, or `len` is over `isize::MAX` (more than a slice may hold).
 ///
 /// # Safety
 /// When `ptr` is non-null and `0 < len <= isize::MAX as usize`, `ptr` must point to `len`
@@ -250,10 +251,12 @@ unsafe fn raw_blob_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
-/// Extracts `blob`'s host bytes, returning empty when pointer or length is null/zero.
+/// `blob`'s bytes, for as long as `blob` is borrowed: empty when its pointer is null or its
+/// size is 0 or over `isize::MAX`. Callers treat empty as no blob.
 ///
 /// # Safety
-/// `blob` must be a live COM blob returned by `GetCachedBlob()`.
+/// The blob's pointer and size, where they pass those checks, describe bytes the blob keeps
+/// readable and unmoved while it is alive (the `ID3DBlob` contract).
 unsafe fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) -> &[u8] {
     // SAFETY: caller ensures `blob` is live; null/zero/oversize pointers yield an empty slice.
     unsafe { raw_blob_bytes(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
