@@ -8366,7 +8366,7 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if should_merge_copy_runs(opt, count, on_wine()) {
+        if opt && count > 1 {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -11819,10 +11819,6 @@ impl Host {
     }
 }
 
-fn should_merge_copy_runs(opt: bool, runs: usize, on_wine: bool) -> bool {
-    opt && runs > 1 && !on_wine
-}
-
 fn copy_run_global_barrier() -> D3D12_GLOBAL_BARRIER {
     let copy_access = D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE;
     D3D12_GLOBAL_BARRIER {
@@ -11888,15 +11884,6 @@ fn null_rtv_desc(desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> D3D12_RENDER_T
 #[cfg(test)]
 mod wine_hardening_tests {
     use super::*;
-
-    #[test]
-    fn copy_barrier_batch_requires_opt_multiple_runs_and_native_windows() {
-        assert!(should_merge_copy_runs(true, 2, false));
-        assert!(!should_merge_copy_runs(true, 1, false));
-        assert!(!should_merge_copy_runs(true, 0, false));
-        assert!(!should_merge_copy_runs(false, 2, false));
-        assert!(!should_merge_copy_runs(true, 2, true));
-    }
 
     #[test]
     fn copy_run_barrier_orders_both_copy_source_and_copy_dest() {
