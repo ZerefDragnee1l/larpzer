@@ -1093,16 +1093,18 @@ fn read_late(late: &Late, by_drain: bool) {
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            // A release may have dropped it while the host texture was made
+            // (no lock held): no memory is cut and nothing reserved then.
+            |q| q.may_reserve(matches!(*late.state(), Bytes::Reading), by_drain, f.total),
             |q, cut| {
                 if !by_drain {
                     q.bytes += f.total;
                 }
-                cut
+                (cut, q.epoch)
             },
         )
     });
-    let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
+    let (Some(f), Some(((buffer, offset, at), epoch))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return;
@@ -1122,7 +1124,7 @@ fn read_late(late: &Late, by_drain: bool) {
         Bytes::Read(detiled.then_some((buffer, offset)), counted),
         f.total,
         by_drain,
-        |n| with_queue(|q| q.bytes = q.bytes.saturating_sub(n)),
+        |n| with_queue(|q| q.unreserve(epoch, n)),
     ) {
         // Released while it was read: the bytes may be anything; queue accounting was undone above.
         add(READ_RELEASED, 1);
@@ -1200,6 +1202,10 @@ struct Queue {
     unbind: Vec<(u64, Arc<Hosted>)>,
     /// Upload bytes waiting.
     bytes: u64,
+    /// Raised each time a drain takes the queue and sets `bytes` to 0
+    /// ([`Queue::taken`]): bytes a read reserved in an earlier epoch are no
+    /// longer in `bytes`, so its undo leaves `bytes` alone ([`Queue::unreserve`]).
+    epoch: u64,
     arena: Option<Arena>,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
@@ -1244,6 +1250,30 @@ fn make_upload(want: Want) -> Option<Made> {
 }
 
 impl Queue {
+    /// Whether a read of `total` bytes may cut upload memory now: only while
+    /// its entry is still being read (`reading`: a release has not dropped
+    /// it, so its memory is still the title's), and for the texture thread
+    /// only within the upload bound. Decided under `QUEUE`, which a release
+    /// also holds while it drops entries, so none drops it between this and
+    /// the reservation.
+    fn may_reserve(&self, reading: bool, by_drain: bool, total: u64) -> bool {
+        reading && (by_drain || self.bytes == 0 || self.bytes + total <= BOUND)
+    }
+
+    /// Takes back `n` bytes reserved in `epoch`, unless a drain has taken
+    /// the queue since (and with it every byte reserved before).
+    fn unreserve(&mut self, epoch: u64, n: u64) {
+        if self.epoch == epoch {
+            self.bytes = self.bytes.saturating_sub(n);
+        }
+    }
+
+    /// A drain took the queue: no byte reserved so far is waiting any more.
+    fn taken(&mut self) {
+        self.bytes = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
     /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
     /// what must be made first. `made`, memory made for an earlier `Want` of
     /// the same `len`: a buffer of its own is taken; an arena replaces the
@@ -3904,7 +3934,7 @@ pub(crate) fn take() -> Option<Drained> {
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
                 return Some(None);
             }
-            q.bytes = 0;
+            q.taken();
             Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
         });
         match taken {
@@ -5281,7 +5311,50 @@ mod slots_showing_batch_tests {
 mod tests {
     use std::sync::{Condvar, Mutex};
 
-    use super::{Bytes, drop_for_release, settle_reading};
+    use super::{BOUND, Bytes, Queue, drop_for_release, settle_reading};
+
+    /// A read released after it reserved, across a drain and a new
+    /// reservation (`release -> drain -> reserve -> settle_reading`): its
+    /// undo belongs to the taken epoch and leaves the new bytes alone.
+    #[test]
+    fn a_release_across_a_drain_does_not_take_a_newer_reservation() {
+        let (f_total, newer) = (16384u64, 4096u64);
+        let mut q = Queue::default();
+        q.bytes += f_total;
+        let reserved_in = q.epoch;
+        let state = Mutex::new(Bytes::Reading);
+        let settled = Condvar::new();
+        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        q.taken();
+        assert_eq!(q.bytes, 0);
+        q.bytes += newer;
+        let kept = settle_reading(&state, &settled, Bytes::Read(None, f_total), f_total, false, |n| {
+            q.unreserve(reserved_in, n)
+        });
+        assert!(!kept);
+        assert_eq!(q.bytes, newer);
+
+        // In the same epoch the undo takes back exactly the read's bytes.
+        q.bytes += f_total;
+        let now = q.epoch;
+        q.unreserve(now, f_total);
+        assert_eq!(q.bytes, newer);
+    }
+
+    /// A read released while its host texture was made
+    /// (`release -> upload_then`): no upload memory is cut for it and
+    /// nothing is reserved, by the texture thread or a drain.
+    #[test]
+    fn a_dropped_read_reserves_nothing() {
+        let q = Queue { bytes: 0, ..Queue::default() };
+        for by_drain in [false, true] {
+            assert!(!q.may_reserve(false, by_drain, 16384));
+            assert!(q.may_reserve(true, by_drain, 16384));
+        }
+        let full = Queue { bytes: BOUND, ..Queue::default() };
+        assert!(!full.may_reserve(true, false, 1));
+        assert!(full.may_reserve(true, true, 1));
+    }
 
     #[test]
     fn read_late_release_during_read_restores_queue_bytes_without_affecting_unrelated_uploads() {
