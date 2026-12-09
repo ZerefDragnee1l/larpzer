@@ -1047,6 +1047,7 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -3209,9 +3210,24 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        // NVIDIA's graphics stages read user data at rows the driver cannot know
+        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
+        // `LARP_HOST_FLOAT` only acts there too.
+        let nvidia = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| d.VendorId == 0x10de);
+        larp_shader::emit::set_host_nvidia(nvidia);
+        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+            tracing::info!(
+                bits = larp_shader::emit::host_float_bits(),
+                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+            );
+        }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -3238,6 +3254,75 @@ fn create() -> windows::core::Result<Host> {
             adapter,
         })
     }
+}
+
+/// The log's `gpu` line: the card the host device is on, as a report needs
+/// it: its name, its PCI ids, the driver's version as DXGI gives it (with
+/// NVIDIA's public number for it on an NVIDIA card), its own memory and the
+/// budget the system gives this process of it.
+fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
+    let driver = match driver {
+        Some(v) => {
+            let part = |shift: u32| (v >> shift) & 0xffff;
+            let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
+            if vendor == 0x10de {
+                let public = Host::nvidia_driver_version_from_umd(v);
+                text.push_str(&format!(" (NVIDIA {}.{:02})", public / 100, public % 100));
+            }
+            text
+        }
+        None => "driver version not given by the system".to_owned(),
+    };
+    let budget = match budget_mb {
+        Some(mb) => format!("the system's budget for this process {mb} MB"),
+        None => "budget not given by the system".to_owned(),
+    };
+    format!(
+        "gpu            {name} (vendor {vendor:#06x}, device {device:#06x}), {driver}, {own_mb} MB of its own memory, {budget}"
+    )
+}
+
+/// Says [`card_line`] for the host device's adapter in the log's summary
+/// lines, and keeps it for the summary a crashed run ends with.
+fn say_card(adapter: Option<&IDXGIAdapter3>) {
+    // SAFETY: plain queries of a live adapter that fill our structures.
+    let line = adapter.and_then(|adapter| unsafe {
+        let desc = adapter.GetDesc1().ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let budget = adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+            .is_ok()
+            .then_some(own.Budget >> 20);
+        Some(card_line(
+            name.trim(),
+            desc.VendorId,
+            desc.DeviceId,
+            driver,
+            (desc.DedicatedVideoMemory >> 20) as u64,
+            budget,
+        ))
+    });
+    let line = line.unwrap_or_else(|| "gpu            the adapter of the host device is not named by the system".to_owned());
+    larp_core::runinfo::set("gpu", line["gpu".len()..].trim_start());
+    println!("{line}");
+}
+
+#[cfg(test)]
+#[test]
+fn the_card_line_names_the_card_its_driver_and_its_memory() {
+    assert_eq!(
+        card_line("NVIDIA GeForce RTX 5060 Laptop GPU", 0x10de, 0x2d19, Some(0x0020_0000_000f_23b8), 7899, Some(7131)),
+        "gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA \
+         591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB"
+    );
+    assert_eq!(
+        card_line("AMD Radeon RX 7800 XT", 0x1002, 0x747e, None, 16_368, None),
+        "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
+         16368 MB of its own memory, budget not given by the system"
+    );
 }
 
 /// Selects the first high-performance hardware D3D12 adapter that supports
@@ -8342,6 +8427,7 @@ impl Host {
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
+        crate::record_stats::requested(copies.len());
         if copies.is_empty() {
             return;
         }
@@ -10764,11 +10850,11 @@ impl Host {
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
         late_threads();
+        self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, 1);
-        self.sweep(&mut submitted, true);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number);
@@ -10817,10 +10903,10 @@ impl Host {
         number
     }
 
-    /// Runs [`sweep`] under the submission lock (`_submitted`) before a
-    /// submission counts as started: immediately when no flights are in the
-    /// air, or after [`SWEEP_SETTLE_MS`] while flights stay in the air.
-    fn sweep(&self, _submitted: &mut [u64; 2], late: bool) {
+    /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
+    /// immediately when no flights are in the air, or after [`SWEEP_SETTLE_MS`]
+    /// while flights stay in the air.
+    fn sweep(&self, late: bool) {
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -10832,8 +10918,11 @@ impl Host {
         // guard in-flight resources via IDLE_FRAMES, refcounts, and deferred
         // retirement (`retire_release`).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = now_ms();
-        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
+        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed))
+            && let Some(_guard) = try_enter_sweep(&SWEEPING)
+        {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -10868,7 +10957,6 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
-        let active = enter_submit_guard();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -10876,6 +10964,10 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        self.sweep(late);
+        crate::submitzones::to(crate::submitzones::Place::Lock);
+        let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -10914,8 +11006,6 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
-        self.sweep(&mut submitted, late);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -15077,11 +15167,15 @@ impl Meter {
                 busy = busy_text(busy),
             );
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
-                tracing::info!("{}", card_memory_line(groups));
+                let line = card_memory_line(groups);
+                // Kept for the summary a crashed run ends with.
+                larp_core::runinfo::set("card memory", line.trim_start());
+                tracing::info!("{line}");
             }
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
+            crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -15903,6 +15997,22 @@ mod present_back_transitions_tests {
         let disjoint = meet(&present, &compute_writes_other);
         assert!(!disjoint.order);
         assert!(!disjoint.textures);
+    }
+}
+
+fn try_enter_sweep(flag: &std::sync::atomic::AtomicBool) -> Option<SweepGuard<'_>> {
+    if flag.swap(true, Ordering::Acquire) {
+        None
+    } else {
+        Some(SweepGuard(flag))
+    }
+}
+
+struct SweepGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SweepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -16926,6 +17036,111 @@ mod execute_own_retirement_tests {
         assert!(should_sweep_before_submit(false, 100, 100));
         assert!(!should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS, 100));
         assert!(should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS + 1, 100));
+    }
+
+    #[test]
+    fn sweep_guard_rejects_concurrent_reentry_and_unwinds_cleanly() {
+        let flag = AtomicBool::new(false);
+        {
+            let first = try_enter_sweep(&flag);
+            assert!(first.is_some());
+            assert!(flag.load(Ordering::Acquire));
+            // Concurrent second sweep skips non-blocking rather than stalling.
+            assert!(try_enter_sweep(&flag).is_none());
+        }
+        assert!(!flag.load(Ordering::Acquire));
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = try_enter_sweep(&flag).expect("flag should be free");
+            panic!("simulated panic in sweep");
+        }));
+        assert!(panicked.is_err());
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(try_enter_sweep(&flag).is_some());
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_submit_lock_narrowing() {
+        use std::hint::black_box;
+        use std::sync::{Barrier, Mutex};
+        use std::time::{Duration, Instant};
+
+        fn percentiles_us(samples: &mut [u64]) -> (f64, f64, f64) {
+            samples.sort_unstable();
+            let pick = |pct: usize| -> f64 {
+                let idx = (samples.len() - 1) * pct / 100;
+                samples[idx] as f64 / 1000.0
+            };
+            (pick(50), pick(95), pick(99))
+        }
+
+        const ROUNDS: usize = 120;
+        let mut old_samples = Vec::with_capacity(ROUNDS);
+        let mut new_samples = Vec::with_capacity(ROUNDS);
+        let mut skipped_reentries = 0usize;
+
+        // Baseline: sweep runs while holding `submitted.lock()`.
+        for _ in 0..ROUNDS {
+            let submitted = Arc::new(Mutex::new(0usize));
+            let entered = Arc::new(Barrier::new(2));
+            let sweeper = {
+                let submitted = Arc::clone(&submitted);
+                let entered = Arc::clone(&entered);
+                std::thread::spawn(move || {
+                    let _g = submitted.lock().unwrap();
+                    entered.wait();
+                    std::thread::sleep(Duration::from_micros(200));
+                })
+            };
+            entered.wait();
+            let t0 = Instant::now();
+            let mut s = submitted.lock().unwrap();
+            *s += 1;
+            black_box(*s);
+            drop(s);
+            old_samples.push(t0.elapsed().as_nanos() as u64);
+            sweeper.join().unwrap();
+        }
+
+        // Patched: sweep runs outside `submitted.lock()` behind `try_enter_sweep`.
+        for _ in 0..ROUNDS {
+            let submitted = Arc::new(Mutex::new(0usize));
+            let sweeping = Arc::new(AtomicBool::new(false));
+            let entered = Arc::new(Barrier::new(2));
+            let done = Arc::new(Barrier::new(2));
+            let sweeper = {
+                let sweeping = Arc::clone(&sweeping);
+                let entered = Arc::clone(&entered);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    let _guard = try_enter_sweep(&sweeping).expect("sweep flag free");
+                    entered.wait();
+                    std::thread::sleep(Duration::from_micros(200));
+                    done.wait();
+                })
+            };
+            entered.wait();
+            if try_enter_sweep(&sweeping).is_none() {
+                skipped_reentries += 1;
+            }
+            let t0 = Instant::now();
+            let mut s = submitted.lock().unwrap();
+            *s += 1;
+            black_box(*s);
+            drop(s);
+            new_samples.push(t0.elapsed().as_nanos() as u64);
+            done.wait();
+            sweeper.join().unwrap();
+        }
+
+        let (op50, op95, op99) = percentiles_us(&mut old_samples);
+        let (np50, np95, np99) = percentiles_us(&mut new_samples);
+        println!(
+            "synthetic_ab_submit_lock_narrowing ({ROUNDS} rounds, 200us simulated sweep): \
+             old_hold_lock p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs=0 bytes=0 | \
+             new_outside_lock p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs=0 bytes=0 skipped_reentries={skipped_reentries}"
+        );
     }
 
     #[test]
