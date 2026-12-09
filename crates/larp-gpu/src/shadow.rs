@@ -1897,18 +1897,6 @@ pub(crate) fn window_use() -> [u64; 7] {
     out
 }
 
-/// Lets go of the copies of windows outside buffers that nothing names any
-/// more. They were never freed, and the world's streaming keeps asking for
-/// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
-/// eight minutes later. A window goes when
-/// - only the table of windows holds its copy: no list not yet reset reads
-///   or writes it, no pass over the heap keeps its range, no submission is
-///   comparing it;
-/// - only the copy holds its host buffer: no descriptor slot views it (a
-///   slot keeps the buffer it views, `HostHeap::kept`), so no draw can read
-///   it through a slot made earlier;
-/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
-///
 const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Groups retired items into `<= IDLE_SHADOW_BATCH_BYTES` chunks so `retire_release`
@@ -1934,11 +1922,24 @@ fn batch_shadow_chunks<T>(
     }
 }
 
+/// Lets go of the copies of windows outside buffers that nothing names any
+/// more. They were never freed, and the world's streaming keeps asking for
+/// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
+/// eight minutes later. A window goes when
+/// - only the table of windows holds its copy: no list not yet reset reads
+///   or writes it, no pass over the heap keeps its range, no submission is
+///   comparing it;
+/// - only the copy holds its host buffer: no descriptor slot views it (a
+///   slot keeps the buffer it views, `HostHeap::kept`), so no draw can read
+///   it through a slot made earlier;
+/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
+///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    if LOOSE_LEN.load(Ordering::Acquire) == 0 {
+    // Nothing to let go: no memory queries.
+    if LOOSE.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         return;
     }
     let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
@@ -1951,7 +1952,6 @@ pub(crate) fn let_go_idle() {
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            LOOSE_LEN.store(0, Ordering::Release);
             return;
         }
         let idle: Vec<(u64, u64)> = map
@@ -1968,7 +1968,6 @@ pub(crate) fn let_go_idle() {
             .map(|(key, _)| *key)
             .collect();
         let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
-        LOOSE_LEN.store(map.len(), Ordering::Release);
         gone
     };
     if gone.is_empty() {
@@ -5414,9 +5413,6 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
-/// Number of entries in [`LOOSE`], maintained under [`LOOSE`] so
-/// [`let_go_idle`] can short-circuit lock-free before querying RAM/VRAM.
-static LOOSE_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// The title memory an ask through a window reads, as (address, bytes):
 /// its own range `[address, end)`, or, for an ask without a length (a root
@@ -5484,7 +5480,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
         note(&shadow);
         map.insert((start, len), shadow.clone());
-        LOOSE_LEN.store(map.len(), Ordering::Release);
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
@@ -5537,7 +5532,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let shadow = Arc::new(shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
-    LOOSE_LEN.store(map.len(), Ordering::Release);
     crate::descriptor::stage::changed(start, start + len);
     Some(shadow)
 }
@@ -6665,18 +6659,6 @@ mod let_go_idle_tests {
     use super::*;
 
     #[test]
-    fn let_go_idle_empty_loose_len_skips_loose_lock() {
-        let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(map.is_empty());
-        assert_eq!(LOOSE_LEN.load(Ordering::Acquire), 0);
-
-        // Hold `LOOSE` across `let_go_idle()`: proves lock-free `LOOSE_LEN == 0`
-        // short-circuits without touching `LOOSE` or stalling on memory queries.
-        let_go_idle();
-        drop(map);
-    }
-
-    #[test]
     fn batch_shadow_chunks_caps_batches_at_16mib_and_preserves_all_items() {
         let mut empty_out: Vec<(usize, Vec<u64>)> = Vec::new();
         batch_shadow_chunks(Vec::<u64>::new(), |&x| x, |b, items| empty_out.push((b, items)));
@@ -6707,114 +6689,6 @@ mod let_go_idle_tests {
                 (20 * MIB as usize, vec![20 * MIB]),
                 (16 * MIB as usize, vec![8 * MIB, 8 * MIB]),
             ]
-        );
-    }
-
-    #[test]
-    #[ignore = "manual release benchmark"]
-    fn benchmark_shadow_let_go_idle_and_batching() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        fn percentiles_us(samples: &mut [u64]) -> (f64, f64, f64) {
-            samples.sort_unstable();
-            let pick = |pct: usize| -> f64 {
-                let idx = (samples.len() - 1) * pct / 100;
-                samples[idx] as f64 / 1000.0
-            };
-            (pick(50), pick(95), pick(99))
-        }
-
-        // 1. Empty LOOSE steady-state: old (lock LOOSE + query RAM/VRAM) vs new (LOOSE_LEN == 0).
-        const IDLE_ROUNDS: usize = 2_000;
-        {
-            let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(map.is_empty());
-            LOOSE_LEN.store(0, Ordering::Release);
-        }
-
-        let mut old_idle_samples = Vec::with_capacity(IDLE_ROUNDS);
-        for _ in 0..IDLE_ROUNDS {
-            let t0 = Instant::now();
-            let _ram = black_box(crate::host::ram_idle_ms(crate::host::available_physical_ram()));
-            let _vram = black_box(crate::cardmem::figures());
-            let empty = LOOSE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-            black_box(empty);
-            old_idle_samples.push(t0.elapsed().as_nanos() as u64);
-        }
-
-        let mut new_idle_samples = Vec::with_capacity(IDLE_ROUNDS);
-        for _ in 0..IDLE_ROUNDS {
-            let t0 = Instant::now();
-            let_go_idle();
-            new_idle_samples.push(t0.elapsed().as_nanos() as u64);
-        }
-
-        let (ip50, ip95, ip99) = percentiles_us(&mut old_idle_samples);
-        let (np50, np95, np99) = percentiles_us(&mut new_idle_samples);
-        println!(
-            "synthetic_ab_shadow_idle_empty ({IDLE_ROUNDS} calls): \
-             old p50={ip50:.2}us p95={ip95:.2}us p99={ip99:.2}us locks={IDLE_ROUNDS} | \
-             new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us locks=0"
-        );
-
-        // 2. Mass loose-shadow retirement: per-item Box retire vs <=16 MiB chunked batches.
-        const BATCH_ROUNDS: usize = 200;
-        const SHADOWS: usize = 512;
-        const MIB: u64 = 1024 * 1024;
-        let mut old_ret_samples = Vec::with_capacity(BATCH_ROUNDS);
-        let mut new_ret_samples = Vec::with_capacity(BATCH_ROUNDS);
-        let mut old_allocs = 0usize;
-        let mut old_bytes = 0usize;
-        let mut new_allocs = 0usize;
-        let mut new_bytes = 0usize;
-        let mut new_max_batch_bytes = 0usize;
-        let sink = Mutex::new(Vec::<Box<dyn std::any::Any + Send>>::new());
-
-        for _ in 0..BATCH_ROUNDS {
-            let items: Vec<(u64, Arc<[u8; 64]>)> = (0..SHADOWS)
-                .map(|_| (MIB, Arc::new([0u8; 64])))
-                .collect();
-            let t0 = Instant::now();
-            let mut out = sink.lock().unwrap();
-            for (_, item) in items {
-                old_allocs += 1;
-                old_bytes += std::mem::size_of::<Arc<[u8; 64]>>();
-                out.push(Box::new(item));
-            }
-            out.clear();
-            drop(out);
-            old_ret_samples.push(t0.elapsed().as_nanos() as u64);
-        }
-
-        for _ in 0..BATCH_ROUNDS {
-            let items: Vec<(u64, Arc<[u8; 64]>)> = (0..SHADOWS)
-                .map(|_| (MIB, Arc::new([0u8; 64])))
-                .collect();
-            let t0 = Instant::now();
-            let mut out = sink.lock().unwrap();
-            batch_shadow_chunks(
-                items,
-                |(len, _)| *len,
-                |bytes, batch| {
-                    new_max_batch_bytes = new_max_batch_bytes.max(bytes);
-                    new_allocs += 2; // Vec + Box
-                    new_bytes += batch.capacity() * std::mem::size_of::<(u64, Arc<[u8; 64]>)>()
-                        + std::mem::size_of::<Vec<(u64, Arc<[u8; 64]>)>>();
-                    out.push(Box::new(batch));
-                },
-            );
-            out.clear();
-            drop(out);
-            new_ret_samples.push(t0.elapsed().as_nanos() as u64);
-        }
-
-        let (rp50, rp95, rp99) = percentiles_us(&mut old_ret_samples);
-        let (bp50, bp95, bp99) = percentiles_us(&mut new_ret_samples);
-        println!(
-            "synthetic_ab_shadow_batch ({BATCH_ROUNDS} rounds x {SHADOWS} shadows): \
-             old_per_item p50={rp50:.2}us p95={rp95:.2}us p99={rp99:.2}us allocs={old_allocs} bytes={old_bytes} | \
-             new_batched p50={bp50:.2}us p95={bp95:.2}us p99={bp99:.2}us allocs={new_allocs} bytes={new_bytes} max_batch_bytes={new_max_batch_bytes}"
         );
     }
 }
