@@ -551,6 +551,10 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         for page in pending.drain(..) {
             j.written.insert(page, now);
         }
+        // A streaming burst can leave a large buffer behind; keep a small one.
+        if pending.capacity() > PENDING_GUARD_PAGES_KEEP {
+            pending.shrink_to(PENDING_GUARD_PAGES_KEEP);
+        }
         HAS_PENDING_GUARD_PAGES.store(false, Ordering::Release);
     }
     for page in guarded {
@@ -569,6 +573,9 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
 /// flushed under `JOURNAL.write()` so concurrent view queries never miss them.
 static PENDING_GUARD_PAGES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static HAS_PENDING_GUARD_PAGES: AtomicBool = AtomicBool::new(false);
+/// Pages of [`PENDING_GUARD_PAGES`] kept allocated after a drain (32 KiB);
+/// above it the buffer is shrunk (best effort) so one burst is not kept.
+const PENDING_GUARD_PAGES_KEEP: usize = 4096;
 
 /// Active `our_write` block ranges `[first, last)` currently executing outside
 /// [`GUARDS`], so `guard`/`protect` only wait when guarding an overlapping
@@ -1423,21 +1430,8 @@ fn write_told(at: usize, len: usize) {
     crate::texevents::ours(at, len);
 }
 
-/// [`writing`] and then our own write `write` into title memory `[at, at +
-/// len)` (`crate::host::write_mapped` of what shaders wrote), with the
-/// guards' lock held from the opening until the bytes are in. `write` may
-/// store only runs of the range (`crate::shadow`'s merge of what the card
-/// changed): the range is what is told and opened, once.
-///
-/// Between the two another thread's guarding ([`guard`]: a refresh, the
-/// submission's asking) could find the blocks just opened, report them
-/// written, and make them read-only again, before our bytes went in.
-/// Under Wine the write (a read of our own process into the title page,
-/// which checks the page is writable first) then failed, piece by piece,
-/// and what the shaders wrote never reached title memory; on Windows the
-/// kernel's write goes through a read-only page and no guard sees it, so
-/// the copies that took the block before it keep the old bytes. Either
-/// way for good: the block stays clean.
+/// An [`our_write`] under way over a span of blocks: while it lives,
+/// [`guard`] and [`unguarded`] wait before touching those blocks.
 struct ActiveWriteGuard(u64);
 
 impl Drop for ActiveWriteGuard {
@@ -1452,6 +1446,24 @@ impl Drop for ActiveWriteGuard {
     }
 }
 
+/// [`writing`] and then our own write `write` into title memory `[at, at +
+/// len)` (`crate::host::write_mapped` of what shaders wrote), with the
+/// blocks marked as being written (an [`ActiveWriteGuard`]) from the opening
+/// until the bytes are in. `write` may store only runs of the range
+/// (`crate::shadow`'s merge of what the card changed): the range is what is
+/// told and opened, once.
+///
+/// Between the two another thread's guarding ([`guard`]: a refresh, the
+/// submission's asking) could find the blocks just opened, report them
+/// written, and make them read-only again, before our bytes went in.
+/// Under Wine the write (a read of our own process into the title page,
+/// which checks the page is writable first) then failed, piece by piece,
+/// and what the shaders wrote never reached title memory; on Windows the
+/// kernel's write goes through a read-only page and no guard sees it, so
+/// the copies that took the block before it keep the old bytes. Either
+/// way for good: the block stays clean. A view taken away meanwhile
+/// ([`unguarded`]) would lose the rest of the write the same way, so both
+/// wait for the span to end.
 pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> R {
     // What shaders wrote, put back: not final any longer
     // (`crate::finals`; a title copy done here was told so already).
@@ -1845,7 +1857,9 @@ fn unguarded(at: usize, len: usize) {
     if crate::writers::observing() {
         OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).retain(|block, _| !range.contains(block));
     }
-    let mut g = guards();
+    // Callers run before the view goes: an `our_write` into it must finish
+    // first, or the rest of its bytes are lost with the view.
+    let mut g = wait_for_active_writes(guards(), first, last);
     // Single-block fast path (common for `XMemMapPhysicalPagesScatter`
     // single-page remaps): zero `Vec` allocations under `GUARDS`.
     if first + 1 == last {
@@ -2657,6 +2671,40 @@ mod tests {
         assert!(!active.remove(id2));
         assert!(active.spans.is_empty());
         assert!(!active.overlaps(0, 100));
+    }
+
+    #[test]
+    fn view_again_waits_for_an_overlapping_our_write() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let block = 0x700usize;
+        let in_write = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let writer = {
+            let (in_write, release) = (Arc::clone(&in_write), Arc::clone(&release));
+            std::thread::spawn(move || {
+                our_write(block * BLOCK, BLOCK, || {
+                    in_write.wait();
+                    release.wait();
+                })
+            })
+        };
+        in_write.wait();
+        let done = Arc::new(AtomicBool::new(false));
+        let remap = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                title_memory_view_again(block * BLOCK, BLOCK);
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!done.load(Ordering::SeqCst), "the view went while our write was under way");
+        release.wait();
+        writer.join().unwrap();
+        remap.join().unwrap();
+        assert!(done.load(Ordering::SeqCst));
     }
 
     #[test]
