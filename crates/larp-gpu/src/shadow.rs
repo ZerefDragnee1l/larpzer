@@ -4537,6 +4537,31 @@ pub(crate) fn zeros() -> Option<u64> {
         .map(|z| z.1)
 }
 
+/// Bytes needed for the shader's stride and shift tables: each has
+/// `SLOT_STRIDES_COUNT` dwords, and root SRVs have no size bound.
+const HEAP_TABLE_ZERO_BYTES: u64 = larp_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+
+/// A zero-filled backing buffer for missing `SLOT_STRIDES` / `SLOT_SHIFTS`
+/// root SRVs. Unlike [`zeros`], this must cover the full 8 MiB shader index
+/// range; a 64 KiB null-page buffer would leave most table reads out of bounds.
+pub(crate) fn heap_tables_zeros() -> Option<u64> {
+    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
+    ZEROS
+        .get_or_init(|| {
+            // A committed resource starts zeroed.
+            let (buffer, _) = host()?.shared_buffer(
+                crate::hostmem::Pool::Copies,
+                HEAP_TABLE_ZERO_BYTES,
+            )?;
+            crate::host::name(&buffer, || "zeros for missing view heap tables".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            Some((buffer, gpu))
+        })
+        .as_ref()
+        .map(|z| z.1)
+}
+
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
 /// our code they were made (`std::panic::Location` of the caller of
 /// `find`; s1's backtraces had no symbols): the first of each
@@ -5392,6 +5417,15 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heap_table_zero_buffer_covers_every_shader_slot() {
+        assert_eq!(HEAP_TABLE_ZERO_BYTES, 8 * 1024 * 1024);
+        assert_eq!(
+            HEAP_TABLE_ZERO_BYTES,
+            u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4
+        );
+    }
 
     /// A placed copy with no first upload is never the answer: the zeroed
     /// copy stands for it, or nothing does, and it is let go in both cases.

@@ -2291,7 +2291,29 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
 }
 
 /// Binds host address `gpu` as the root view (`Arg::Srv` or `Arg::Cbv`) at `param`,
-/// or falls back to `crate::shadow::zeros` when `gpu` is `None`. False if unavailable.
+/// or uses the caller-provided zero buffer when `gpu` is `None`. False if unavailable.
+fn root_at_with_fallback(
+    sent: &mut Sent,
+    list: &HostList,
+    kind: Arg,
+    gpu: Option<u64>,
+    param: u32,
+    compute: bool,
+    fallback: fn() -> Option<u64>,
+) -> bool {
+    let Some(gpu) = gpu.or_else(fallback) else {
+        return record_guard_drop(
+            GuardDrop::NoZerosBuffer,
+            "draw: dropped, root view zeros fallback buffer unavailable",
+        );
+    };
+    // SAFETY: an open list; the address is in a buffer the list holds, or
+    // in the process-lifetime zero buffer returned by `fallback`.
+    unsafe { sent.set(list, compute, param, kind, gpu) };
+    true
+}
+
+/// Binds a root view, using the 64 KiB null-page buffer when `gpu` is absent.
 fn root_at(
     sent: &mut Sent,
     list: &HostList,
@@ -2300,16 +2322,7 @@ fn root_at(
     param: u32,
     compute: bool,
 ) -> bool {
-    let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
-        return record_guard_drop(
-            GuardDrop::NoZerosBuffer,
-            "draw: dropped, root view zeros fallback buffer unavailable",
-        );
-    };
-    // SAFETY: an open list; the address is in a buffer the list holds, or
-    // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, kind, gpu) };
-    true
+    root_at_with_fallback(sent, list, kind, gpu, param, compute, crate::shadow::zeros)
 }
 
 /// Binds host address `gpu` as the root SRV at `param`, or with none the
@@ -3937,7 +3950,15 @@ impl State {
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
                             None => {
                                 once!("view heap: a shader picks buffers from one that is not set");
-                                if !root_at(&mut self.sent, list, Arg::Srv, None, param, compute) {
+                                if !root_at_with_fallback(
+                                    &mut self.sent,
+                                    list,
+                                    Arg::Srv,
+                                    None,
+                                    param,
+                                    compute,
+                                    crate::shadow::heap_tables_zeros,
+                                ) {
                                     return false;
                                 }
                             }
@@ -3955,7 +3976,15 @@ impl State {
                                 once!(
                                     "view heap: a shader reads buffers through one that is not set"
                                 );
-                                if !root_at(&mut self.sent, list, Arg::Srv, None, param, compute) {
+                                if !root_at_with_fallback(
+                                    &mut self.sent,
+                                    list,
+                                    Arg::Srv,
+                                    None,
+                                    param,
+                                    compute,
+                                    crate::shadow::heap_tables_zeros,
+                                ) {
                                     return false;
                                 }
                             }
