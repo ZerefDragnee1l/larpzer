@@ -78,7 +78,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -101,6 +101,9 @@ use crate::object::This;
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
+
+/// `NVSDK_NGX_Result_FAIL_InvalidParameter`.
+const NGX_INVALID_PARAMETER: u32 = 0xBAD0_0005;
 
 /// The most frames generated to one of the title's (a 6x rate).
 const MOST_GENERATED: u32 = 5;
@@ -204,6 +207,28 @@ const NO_UPSCALER: &str =
 
 const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport records): no camera";
 
+/// Why `generator` has no answer of [`prepare`]'s: the layer does not answer
+/// the title's upscaler. Where that is because the generator's own runtime
+/// is not there (no `fsr\` or `dlss\` folder, as with an UPDATE package
+/// extracted alone), that is what is said: it is what the user can mend.
+fn not_prepared(generator: Generator) -> String {
+    let upscaler = match generator {
+        Generator::Dlss => Some(crate::dlss::DLSS),
+        Generator::Fsr => Some(crate::dlss::FSR),
+        Generator::Ditto => Some(crate::dlss::DITTO),
+        Generator::Mvfg => None,
+    };
+    no_upscaler(upscaler.and_then(crate::dlss::why_missing))
+}
+
+/// [`not_prepared`]'s words, by why the generator's runtime is not there.
+fn no_upscaler(runtime: Option<&str>) -> String {
+    match runtime {
+        Some(why) => format!("its runtime is not there ({why}), so the layer does not answer the title's upscaler"),
+        None => NO_UPSCALER.to_owned(),
+    }
+}
+
 /// `generator` can generate in this run.
 fn can(generator: Generator) -> bool {
     GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
@@ -215,7 +240,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
     }
-    let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))?;
+    let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(not_prepared(generator)))?;
     Ok(match generator {
         Generator::Dlss => crate::mfg::effective_max_generated(raw).clamp(1, MOST_GENERATED),
         _ => raw,
@@ -516,18 +541,192 @@ fn file_version(file: &[u8]) -> Option<[u16; 4]> {
     ])
 }
 
+/// Formats a 4-part DLL file version (`VS_FIXEDFILEINFO`) as
+/// `major.minor.build.revision`.
+fn format_version(version: [u16; 4]) -> String {
+    format!("{}.{}.{}.{}", version[0], version[1], version[2], version[3])
+}
+
+/// A DLL loaded in this process: its full path and its `VS_FIXEDFILEINFO` file
+/// version.
+#[cfg_attr(test, derive(Clone))]
+struct LoadedDll {
+    path: String,
+    version: [u16; 4],
+}
+
+/// Queries the loaded module `name` for its on-disk path and `VS_FIXEDFILEINFO`
+/// version, pinning the module handle with `GetModuleHandleExW` while reading
+/// its path. Returns `None` if the module is not loaded, its path is truncated,
+/// or its version resource cannot be read.
+fn loaded_dll_path_and_version(name: &str) -> Option<(std::ffi::OsString, [u16; 4])> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let mut module = std::ptr::null_mut();
+    // SAFETY: null-terminated module name and valid out-pointer; increments refcount on success.
+    if unsafe { GetModuleHandleExW(0, wide.as_ptr(), &mut module) } == 0 || module.is_null() {
+        return None;
+    }
+    let mut path = [0u16; 1024];
+    // SAFETY: pinned module handle and buffer of the length given.
+    let length =
+        unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+    // SAFETY: releases the reference acquired by GetModuleHandleExW above.
+    unsafe { FreeLibrary(module) };
+    // The whole buffer: a path cut short.
+    let path = path
+        .get(..length)
+        .filter(|p| !p.is_empty() && p.len() < 1024)?;
+    let os_path = std::ffi::OsString::from_wide(path);
+    let version = file_version(&std::fs::read(&os_path).ok()?)?;
+    Some((os_path, version))
+}
+
+/// Queries the loaded module `name` for its display path and version (used only
+/// on `0xbad00005` failure diagnostics).
+fn loaded_dll_info(name: &str) -> Option<LoadedDll> {
+    let (os_path, version) = loaded_dll_path_and_version(name)?;
+    Some(LoadedDll {
+        path: os_path.to_string_lossy().into_owned(),
+        version,
+    })
+}
+
+/// Whether the loaded `nvngx_dlss.dll` and `nvngx_dlssg.dll` 4-part file
+/// versions differ.
+fn version_mismatch(sr_ver: [u16; 4], fg_ver: [u16; 4]) -> bool {
+    sr_ver != fg_ver
+}
+
+/// Warning text when loaded `nvngx_dlss.dll` and `nvngx_dlssg.dll` versions
+/// disagree after `0xbad00005` (`InvalidParameter`); `None` when all four
+/// version components match.
+fn version_mismatch_warning(
+    sr: &LoadedDll,
+    fg: &LoadedDll,
+    model_folder: Option<&str>,
+    on_wine: bool,
+) -> Option<String> {
+    if !version_mismatch(sr.version, fg.version) {
+        return None;
+    }
+    let place = match model_folder {
+        Some(folder) => format!("the DLSS model folder ({folder}) or larp.exe's folder"),
+        None => "larp.exe's folder (or a folder named by LARP_DLSS_PATH)".to_owned(),
+    };
+    let wine_note = if on_wine {
+        "; under Wine/Proton, the host NVIDIA driver's Wine copy of nvngx_dlssg.dll can shadow or mismatch a bundled nvngx_dlss.dll"
+    } else {
+        ""
+    };
+    Some(format!(
+        "DLSS frame generation: nvngx_dlss.dll ({sr_ver} at {sr_path}) and nvngx_dlssg.dll \
+         ({fg_ver} at {fg_path}) have mismatched versions; mismatched DLSS / DLSS-G DLLs can \
+         fail evaluation with 0xbad00005 (InvalidParameter); place a matching pair in {place} \
+         (NGX searches larp.exe's folder before the model folder; if 0xbad00005 recurs after \
+         restarting, re-check the loaded paths reported here{wine_note})",
+        sr_ver = format_version(sr.version),
+        sr_path = sr.path,
+        fg_ver = format_version(fg.version),
+        fg_path = fg.path,
+    ))
+}
+
+/// State for the one-shot `0xbad00005` DLL version mismatch check.
+///
+/// Retains already-read metadata for either DLL across retries so a loaded DLL
+/// is not re-read from disk on repeated `0xbad00005` failures while the
+/// companion DLL is absent, and stops all probing once both DLLs have been
+/// compared.
+struct VersionMismatchCheck {
+    done: bool,
+    sr: Option<LoadedDll>,
+    fg: Option<LoadedDll>,
+}
+
+impl VersionMismatchCheck {
+    const fn new() -> Self {
+        Self {
+            done: false,
+            sr: None,
+            fg: None,
+        }
+    }
+
+    fn evaluate<F, M>(
+        &mut self,
+        mut lookup: F,
+        model_folder: M,
+        on_wine: bool,
+    ) -> Option<([u16; 4], [u16; 4], String)>
+    where
+        F: FnMut(&str) -> Option<LoadedDll>,
+        M: FnOnce() -> Option<String>,
+    {
+        if self.done {
+            return None;
+        }
+        if self.sr.is_none() {
+            self.sr = lookup("nvngx_dlss.dll");
+        }
+        if self.fg.is_none() {
+            self.fg = lookup("nvngx_dlssg.dll");
+        }
+        let (Some(sr), Some(fg)) = (&self.sr, &self.fg) else {
+            return None;
+        };
+        self.done = true;
+        let sr_ver = sr.version;
+        let fg_ver = fg.version;
+        let folder = model_folder();
+        let message = version_mismatch_warning(sr, fg, folder.as_deref(), on_wine);
+        self.sr = None;
+        self.fg = None;
+        message.map(|msg| (sr_ver, fg_ver, msg))
+    }
+}
+
+/// Checks once (only after an `InvalidParameter` / `0xbad00005` evaluation
+/// failure) whether loaded `nvngx_dlss.dll` and `nvngx_dlssg.dll` have
+/// mismatched versions, emitting at most one warning per run. Caches
+/// already-read per-module metadata across retries if only one DLL is loaded,
+/// and does zero work on healthy runs.
+fn warn_if_dlss_version_mismatch() {
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    static STATE: Mutex<VersionMismatchCheck> = Mutex::new(VersionMismatchCheck::new());
+    if CHECKED.load(Acquire) {
+        return;
+    }
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let warning = state.evaluate(loaded_dll_info, crate::dlss::model_folder, crate::host::on_wine());
+    if state.done {
+        CHECKED.store(true, Release);
+    }
+    drop(state);
+    if let Some((sr_ver, fg_ver, message)) = warning {
+        tracing::warn!(
+            sr_version = %format_version(sr_ver),
+            fg_version = %format_version(fg_ver),
+            "{message}"
+        );
+    }
+}
+
 /// What a message says of the version of DLSS frame generation's model,
 /// `nvngx_dlssg.dll`: `loaded` is the version of the file the process has
 /// loaded by that name, `in_folder` that of the file in the model folder.
 /// NGX may load a model from elsewhere (one it downloaded, under a name of
 /// its own), so only a loaded file's version is said to be the one in use.
 fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> String {
-    let dotted = |v: [u16; 4]| format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3]);
     match (loaded, in_folder) {
-        (Some(version), _) => format!("the nvngx_dlssg.dll loaded is version {}", dotted(version)),
+        (Some(version), _) => {
+            format!("the nvngx_dlssg.dll loaded is version {}", format_version(version))
+        }
         (None, Some(version)) => format!(
             "the nvngx_dlssg.dll in the model folder is version {}; NGX may have loaded another",
-            dotted(version)
+            format_version(version)
         ),
         (None, None) => {
             "no nvngx_dlssg.dll is loaded by that name or in the model folder: its version is not known".to_owned()
@@ -538,38 +737,23 @@ fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> 
 /// [`dlssg_version_said`] of this process and its model folder; the
 /// folder's file is read only where none is loaded.
 fn dlssg_version() -> String {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     const FILE: &str = "nvngx_dlssg.dll";
-    let loaded = || {
-        let name: Vec<u16> = FILE.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: a terminated name.
-        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
-        if module.is_null() {
-            return None;
-        }
-        let mut path = [0u16; 1024];
-        // SAFETY: a module's handle and a buffer of the length given.
-        let length =
-            unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
-        // The whole buffer: a path cut short.
-        let path = path
-            .get(..length)
-            .filter(|p| !p.is_empty() && p.len() < 1024)?;
-        file_version(&std::fs::read(std::ffi::OsString::from_wide(path)).ok()?)
-    };
     let in_folder = || {
         let folder = crate::dlss::model_folder()?;
         file_version(&std::fs::read(std::path::Path::new(&folder).join(FILE)).ok()?)
     };
-    let loaded = loaded();
+    let loaded = loaded_dll_path_and_version(FILE).map(|(_, version)| version);
     let in_folder = if loaded.is_none() { in_folder() } else { None };
     dlssg_version_said(loaded, in_folder)
 }
 
 #[cfg(test)]
 mod dlssg_version_tests {
-    use super::{count_note, dlssg_version, dlssg_version_said, file_version, models_place};
+    use super::{
+        LoadedDll, NO_UPSCALER, VersionMismatchCheck, count_note, dlssg_version,
+        dlssg_version_said, file_version, format_version, models_place, no_upscaler,
+        version_mismatch, version_mismatch_warning,
+    };
 
     /// A `VS_FIXEDFILEINFO` up to its file version.
     fn fixed(structure: u32, version: [u16; 4]) -> Vec<u8> {
@@ -583,6 +767,15 @@ mod dlssg_version_tests {
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect()
+    }
+
+    /// #4191: with no `fsr\` folder the menu said only that the layer does
+    /// not answer the title's upscaler, not that the runtime is missing.
+    #[test]
+    fn a_generator_not_prepared_says_why_its_runtime_is_not_there() {
+        let said = no_upscaler(Some("no fsr/amd_fidelityfx_loader_dx12.dll"));
+        assert!(said.starts_with("its runtime is not there (no fsr/amd_fidelityfx_loader_dx12.dll)"), "{said}");
+        assert_eq!(no_upscaler(None), NO_UPSCALER);
     }
 
     #[test]
@@ -704,6 +897,155 @@ mod dlssg_version_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn format_version_joins_all_four_parts() {
+        assert_eq!(format_version([310, 9, 16, 0]), "310.9.16.0");
+        assert_eq!(format_version([310, 2, 1, 0]), "310.2.1.0");
+        assert_eq!(format_version([3, 7, 20, 4]), "3.7.20.4");
+    }
+
+    #[test]
+    fn matching_dlss_versions_are_not_mismatched() {
+        assert!(!version_mismatch([310, 9, 16, 0], [310, 9, 16, 0]));
+        assert!(!version_mismatch([3, 7, 20, 4], [3, 7, 20, 4]));
+    }
+
+    #[test]
+    fn differing_dlss_and_dlssg_versions_are_mismatched() {
+        assert!(version_mismatch([310, 9, 16, 0], [310, 2, 1, 0]));
+        assert!(version_mismatch([310, 9, 16, 0], [310, 9, 15, 0]));
+        assert!(version_mismatch([310, 9, 16, 0], [310, 9, 16, 1]));
+        assert!(version_mismatch([3, 7, 20, 0], [310, 2, 1, 0]));
+    }
+
+    #[test]
+    fn version_mismatch_warning_names_both_paths_versions_and_remediation() {
+        let sr = LoadedDll {
+            path: r"Z:\larp\dlss\nvngx_dlss.dll".to_owned(),
+            version: [310, 9, 16, 0],
+        };
+        let fg_old = LoadedDll {
+            path: r"C:\windows\system32\nvngx_dlssg.dll".to_owned(),
+            version: [310, 2, 1, 0],
+        };
+        let fg_same = LoadedDll {
+            path: r"Z:\larp\dlss\nvngx_dlssg.dll".to_owned(),
+            version: [310, 9, 16, 0],
+        };
+
+        assert_eq!(
+            version_mismatch_warning(&sr, &fg_same, Some(r"Z:\larp\dlss"), true),
+            None
+        );
+
+        let warned_wine = version_mismatch_warning(&sr, &fg_old, Some(r"Z:\larp\dlss"), true)
+            .expect("mismatch warning on Wine");
+        assert!(warned_wine.contains("310.9.16.0"), "{warned_wine}");
+        assert!(warned_wine.contains("310.2.1.0"), "{warned_wine}");
+        assert!(warned_wine.contains(&sr.path), "{warned_wine}");
+        assert!(warned_wine.contains(&fg_old.path), "{warned_wine}");
+        assert!(warned_wine.contains("0xbad00005"), "{warned_wine}");
+        assert!(warned_wine.contains(r"Z:\larp\dlss"), "{warned_wine}");
+        assert!(warned_wine.contains("Wine/Proton"), "{warned_wine}");
+
+        let warned_win = version_mismatch_warning(&sr, &fg_old, None, false)
+            .expect("mismatch warning on native Windows");
+        assert!(warned_win.contains("larp.exe's folder"), "{warned_win}");
+        assert!(warned_win.contains("LARP_DLSS_PATH"), "{warned_win}");
+        assert!(!warned_win.contains("Wine/Proton"), "{warned_win}");
+    }
+
+    #[test]
+    fn mismatch_check_caches_present_dll_across_retries_until_companion_loads() {
+        use std::cell::Cell;
+
+        let sr = LoadedDll {
+            path: r"Z:\larp\dlss\nvngx_dlss.dll".to_owned(),
+            version: [310, 9, 16, 0],
+        };
+        let fg = LoadedDll {
+            path: r"C:\windows\system32\nvngx_dlssg.dll".to_owned(),
+            version: [310, 2, 1, 0],
+        };
+
+        let mut check = VersionMismatchCheck::new();
+        let sr_lookups = Cell::new(0usize);
+        let fg_lookups = Cell::new(0usize);
+        let fg_loaded = Cell::new(false);
+
+        let lookup = |name: &str| match name {
+            "nvngx_dlss.dll" => {
+                sr_lookups.set(sr_lookups.get() + 1);
+                Some(sr.clone())
+            }
+            "nvngx_dlssg.dll" => {
+                fg_lookups.set(fg_lookups.get() + 1);
+                fg_loaded.get().then(|| fg.clone())
+            }
+            other => panic!("unexpected module query: {other}"),
+        };
+
+        // First two retries: only nvngx_dlss.dll is loaded. It must be read once and cached.
+        assert!(check.evaluate(lookup, || panic!("folder queried early"), true).is_none());
+        assert!(check.evaluate(lookup, || panic!("folder queried early"), true).is_none());
+        assert!(!check.done);
+        assert_eq!(sr_lookups.get(), 1);
+        assert_eq!(fg_lookups.get(), 2);
+
+        // Third retry: companion DLL loads; cached SR metadata is reused and warning fires once.
+        fg_loaded.set(true);
+        let (sr_ver, fg_ver, msg) = check
+            .evaluate(lookup, || Some(r"Z:\larp\dlss".to_owned()), true)
+            .expect("mismatch warning once both DLLs are loaded");
+        assert_eq!(sr_ver, [310, 9, 16, 0]);
+        assert_eq!(fg_ver, [310, 2, 1, 0]);
+        assert!(msg.contains("310.9.16.0") && msg.contains("310.2.1.0"), "{msg}");
+        assert!(check.done);
+        assert_eq!(sr_lookups.get(), 1);
+        assert_eq!(fg_lookups.get(), 3);
+
+        // Subsequent retries after completion must perform zero lookups.
+        assert!(check.evaluate(lookup, || panic!("folder queried after done"), true).is_none());
+        assert_eq!(sr_lookups.get(), 1);
+        assert_eq!(fg_lookups.get(), 3);
+    }
+
+    #[test]
+    fn mismatch_check_does_not_reread_fg_dll_when_sr_is_never_loaded() {
+        let fg = LoadedDll {
+            path: r"C:\windows\system32\nvngx_dlssg.dll".to_owned(),
+            version: [310, 2, 1, 0],
+        };
+
+        let mut check = VersionMismatchCheck::new();
+        let mut sr_lookups = 0usize;
+        let mut fg_lookups = 0usize;
+
+        for _ in 0..8 {
+            let res = check.evaluate(
+                |name| match name {
+                    "nvngx_dlss.dll" => {
+                        sr_lookups += 1;
+                        None
+                    }
+                    "nvngx_dlssg.dll" => {
+                        fg_lookups += 1;
+                        Some(fg.clone())
+                    }
+                    other => panic!("unexpected module query: {other}"),
+                },
+                || panic!("folder queried while SR absent"),
+                false,
+            );
+            assert!(res.is_none());
+        }
+
+        // Only nvngx_dlss.dll (not loaded) is probed on retries; loaded nvngx_dlssg.dll is read once.
+        assert_eq!(sr_lookups, 8);
+        assert_eq!(fg_lookups, 1);
+        assert!(!check.done);
     }
 }
 
@@ -1030,6 +1372,12 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    /// [`View::of`], from what it reads of the dispatch: its two planes, its
+    /// field of view in radians and whether its depth is inverted.
+    fn of_dispatch(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1052,9 +1400,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -1073,7 +1421,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -1204,6 +1552,104 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
+/// From 4× up (three or more pictures waiting), shifting every pending
+/// deadline can consume the entire gap before the next render. Fit them
+/// between the first generated frame and the original title-frame deadline
+/// instead. The title frame never moves later: when the first generated frame
+/// is ready only after its deadline, the generated ones are clamped to it and
+/// `take_due` skips them. 2× and 3× keep the uniform shift.
+fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration) {
+    let n = waiting.len() as u32;
+    if n >= 3 {
+        let last = waiting.back().unwrap().0;
+        let first = (start + shift).min(last);
+        let span = last.saturating_duration_since(first);
+        for (i, (at, _)) in waiting.iter_mut().enumerate() {
+            *at = first + span * (i as u32 + 1) / n;
+        }
+    } else {
+        for (at, _) in waiting {
+            *at += shift;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn four_x_anchor_preserves_the_title_deadline() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let times = |q: &VecDeque<(Instant, Shown)>| q.iter().map(|(at, _)| *at).collect::<Vec<_>>();
+    let mut pending = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut pending, start, Duration::from_millis(6));
+    assert_eq!(times(&pending), [at(12), at(18), at(24)]);
+
+    // 5× and 6×: the title's own deadline stays, the generated ones are fitted before it.
+    let mut five_x = VecDeque::from([
+        (at(10), Shown::Generated(1)),
+        (at(20), Shown::Generated(2)),
+        (at(30), Shown::Generated(3)),
+        (at(40), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut five_x, start, Duration::from_millis(8));
+    assert_eq!(times(&five_x), [at(16), at(24), at(32), at(40)]);
+    let mut six_x = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Generated(3)),
+        (at(32), Shown::Generated(4)),
+        (at(40), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut six_x, start, Duration::from_millis(5));
+    assert_eq!(times(&six_x), [at(12), at(19), at(26), at(33), at(40)]);
+
+    // 2× and 3× keep the uniform shift.
+    let mut two_x = VecDeque::from([(at(16), Shown::Kept)]);
+    anchor_deadlines(&mut two_x, start, Duration::from_millis(6));
+    assert_eq!(times(&two_x), [at(22)]);
+    let mut three_x = VecDeque::from([(at(10), Shown::Generated(1)), (at(20), Shown::Kept)]);
+    anchor_deadlines(&mut three_x, start, Duration::from_millis(6));
+    assert_eq!(times(&three_x), [at(16), at(26)]);
+
+    // A first frame made after the title's deadline keeps the title at 24 ms;
+    // the late generated frames are clamped to it and skipped.
+    let mut late = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut late, start, Duration::from_millis(30));
+    assert_eq!(times(&late), [at(24), at(24), at(24)]);
+    assert!(take_due(&mut late, at(24)) == Some((Shown::Kept, 2)));
+    assert!(late.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn four_x_wake_past_the_cap_keeps_the_title_deadline() {
+    // The pacer's own path at 4x: a 32 ms title interval, a fence wake at
+    // 25 ms, the shift capped by `anchor_wait_cap` (7 ms).
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let most = anchor_wait_cap(Duration::from_millis(32), 3);
+    assert_eq!(most, Duration::from_millis(7));
+    let took = Duration::from_millis(25);
+    let mut pending = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut pending, start, took.min(most));
+    assert_eq!(pending.back().map(|&(at, _)| at), Some(at(24)));
+    // A uniform shift would leave `Kept` due at 31 ms and show `Generated(2)` at 25.
+    assert!(take_due(&mut pending, start + took) == Some((Shown::Kept, 2)));
+    assert!(pending.is_empty());
+}
+
 #[cfg(test)]
 #[test]
 fn late_pacer_skips_only_superseded_generated_pictures() {
@@ -1260,6 +1706,157 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
+    mid: Midframe,
+}
+
+static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
+static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
+/// (`LARP_FG_MIDFRAME`: `1` enables anywhere, `0` disables anywhere;
+/// unset defaults to on under Wine/Proton where drivers such as RADV expose a
+/// single graphics queue, and off on native Windows).
+fn midframe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_FG_MIDFRAME").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::host::on_wine(),
+    })
+}
+
+struct Midframe {
+    prev_lists: f64,
+    split_frac: f64,
+    /// Pending GPU fence observations: `(fence_value, is_generated, was_injected)`.
+    observe: VecDeque<(u64, bool, bool)>,
+    last_gpu_gen: Option<Instant>,
+    last_gpu_kept: Option<Instant>,
+    last_dt_gen_to_kept: Option<(f64, bool)>,
+}
+
+impl Midframe {
+    fn new() -> Self {
+        Self {
+            prev_lists: 0.0,
+            split_frac: 0.50,
+            observe: VecDeque::new(),
+            last_gpu_gen: None,
+            last_gpu_kept: None,
+            last_dt_gen_to_kept: None,
+        }
+    }
+
+    /// Updates smoothed command-list count from the completed frame and returns
+    /// the next frame's injection threshold (0 when midframe pacing should not arm).
+    fn arm_for_next_frame(&mut self, prev: usize, each: u32) -> usize {
+        if prev > 0 {
+            self.prev_lists = if self.prev_lists == 0.0 {
+                prev as f64
+            } else {
+                self.prev_lists * 0.85 + prev as f64 * 0.15
+            };
+        }
+        if each == 1 && self.prev_lists >= 4.0 {
+            (self.prev_lists * self.split_frac).round().clamp(1.0, self.prev_lists) as usize
+        } else {
+            0
+        }
+    }
+
+    fn push_observe(&mut self, fence: u64, is_gen: bool, injected: bool) {
+        if self.observe.len() >= 12 {
+            self.observe.pop_front();
+        }
+        self.observe.push_back((fence, is_gen, injected));
+    }
+
+    /// Records one completed GPU present timestamp and nudges `split_frac` so
+    /// `Gen -> Kept` and `Kept -> Gen` converge to an equal 50/50 split.
+    fn record_gpu_completion(&mut self, now: Instant, is_gen: bool, injected: bool) {
+        if is_gen {
+            if let Some(t_kept) = self.last_gpu_kept {
+                let dt2 = now.saturating_duration_since(t_kept).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&dt2)
+                    && let Some((dt1, was_injected)) = self.last_dt_gen_to_kept.take()
+                    && was_injected
+                {
+                    let total = dt1 + dt2;
+                    if (4.0..=150.0).contains(&total) {
+                        let ratio = dt1 / total;
+                        let err = (ratio - 0.50).clamp(-0.20, 0.20);
+                        self.split_frac = (self.split_frac - 0.10 * err).clamp(0.10, 0.90);
+                    }
+                }
+            }
+            self.last_gpu_gen = Some(now);
+        } else {
+            if let Some(t_gen) = self.last_gpu_gen {
+                let dt1 = now.saturating_duration_since(t_gen).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&dt1) {
+                    self.last_dt_gen_to_kept = Some((dt1, injected));
+                }
+            }
+            self.last_gpu_kept = Some(now);
+        }
+    }
+
+    fn drain_completed(&mut self, fence: &ID3D12Fence) {
+        // SAFETY: our fence.
+        let done = unsafe { fence.GetCompletedValue() };
+        let now = Instant::now();
+        while let Some(&(val, is_gen, injected)) = self.observe.front() {
+            if done < val {
+                break;
+            }
+            self.observe.pop_front();
+            self.record_gpu_completion(now, is_gen, injected);
+        }
+    }
+}
+
+impl Drop for Presenting {
+    fn drop(&mut self) {
+        MIDFRAME_TARGET.store(0, Release);
+    }
+}
+
+/// Called on the graphics submission thread right after a batch of `n_lists`
+/// command lists has been sent to `GRAPHICS` (with no `Host` lock held).
+/// When `LARP_FG_MIDFRAME` is active and `Kept(N)` is still waiting while Frame N+1
+/// crosses the self-calibrated GPU-work midpoint, injects `Kept(N)` directly
+/// onto `GRAPHICS` so `Gen(N) -> Kept(N)` and `Kept(N) -> Gen(N+1)` split the
+/// GPU frame evenly on a single graphics queue.
+pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
+    if !midframe_on() || n_lists == 0 {
+        return;
+    }
+    let total = MIDFRAME_LISTS.fetch_add(n_lists, Relaxed) + n_lists;
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    let mut presenting = held(&PRESENTING);
+    let Some(p) = presenting.as_mut() else {
+        MIDFRAME_TARGET.store(0, Release);
+        return;
+    };
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    MIDFRAME_TARGET.store(0, Release);
+    if let Some((_, shown)) = p.waiting.pop_front() {
+        p.anchor = None;
+        let before = p.sent;
+        p.show(host, shown);
+        if p.sent > before {
+            p.mid.push_observe(p.sent, false, true);
+        }
+        drop(presenting);
+        WAITING.notify_one();
+    }
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1297,6 +1894,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            mid: Midframe::new(),
         })
     }
 
@@ -1452,20 +2050,24 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.present(host);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, host: &Host) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        PRESENTED.fetch_add(1, Relaxed);
+        // Serialize Present against concurrent GRAPHICS queue submissions
+        // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
+        // (`nvwgf2umx.dll` crash #4785 / #2568).
+        if crate::host::presented(host.present_swap_chain(&self.swap_chain)) {
+            PRESENTED.fetch_add(1, Relaxed);
+        }
     }
 
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        MIDFRAME_TARGET.store(0, Release);
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
@@ -1648,9 +2250,30 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
             render = format_args!("{}x{}", render[0], render[1]),
             "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
         );
+        if refused_at_any_size(result) {
+            give_up(
+                Generator::Dlss,
+                format_args!("NGX would not make the feature ({})", result_text(result)),
+                || {
+                    to_try(
+                        Generator::Dlss,
+                        crate::dlss::model_folder().is_some(),
+                        dlssg_version,
+                    )
+                },
+            );
+        }
         return None;
     }
     Some(NgxFeature { handle: handle as usize, params: params as usize })
+}
+
+/// Whether NGX's `result` for making the frame generation feature says this
+/// system cannot run it at any size or format (`FeatureNotSupported`,
+/// `FeatureNotFound`): then it is given up for the run, where other refusals
+/// are kept for the pictures they were for, as other ones may be made.
+fn refused_at_any_size(result: u32) -> bool {
+    matches!(result, 0xBAD0_0001 | 0xBAD0_0004)
 }
 
 /// What one of NGX's evaluations is told, besides its index.
@@ -1838,8 +2461,27 @@ fn to_try(
 #[cfg(test)]
 mod give_up_tests {
     use super::{
-        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up, to_try,
+        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up,
+        refused_at_any_size, result_text, to_try,
     };
+
+    #[test]
+    fn dlss_is_given_up_only_where_ngx_refuses_the_feature_at_any_size() {
+        for (result, name) in [
+            (0xBAD0_0001, "FeatureNotSupported"),
+            (0xBAD0_0004, "FeatureNotFound"),
+        ] {
+            assert!(refused_at_any_size(result), "{name}");
+            assert!(
+                result_text(result).contains(&format!("({name}: ")),
+                "{name}"
+            );
+        }
+        // A success, and refusals of a picture's size, format or memory.
+        for result in [0x1, 0xBAD0_0000, 0xBAD0_0005, 0xBAD0_000D, 0xBAD0_000E] {
+            assert!(!refused_at_any_size(result), "{}", result_text(result));
+        }
+    }
 
     #[test]
     fn a_generator_is_given_up_at_the_eighth_failure_in_a_row() {
@@ -2131,6 +2773,7 @@ pub(crate) fn present(
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
+    let mut eval_invalid_param = false;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
@@ -2199,6 +2842,7 @@ pub(crate) fn present(
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
+                                eval_invalid_param = result == NGX_INVALID_PARAMETER;
                                 failure = Some(evaluation_failure(result));
                                 break;
                             }
@@ -2305,6 +2949,9 @@ pub(crate) fn present(
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
+            if eval_invalid_param {
+                warn_if_dlss_version_mismatch();
+            }
             static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
@@ -2338,9 +2985,21 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
+    let before = p.sent;
     p.show(host, Shown::Generated(0));
+    if midframe_on() {
+        let prev = MIDFRAME_LISTS.swap(0, Relaxed);
+        let target = p.mid.arm_for_next_frame(prev, each);
+        if p.sent > before {
+            p.mid.push_observe(p.sent, true, false);
+            MIDFRAME_TARGET.store(target, Release);
+        } else {
+            MIDFRAME_TARGET.store(0, Release);
+        }
+    }
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
@@ -2356,8 +3015,10 @@ pub(crate) fn present(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    MIDFRAME_TARGET.store(0, Release);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
+    p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
@@ -2391,6 +3052,17 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
+/// Safety fallback deadline for midframe-paced `Kept(N)` once `Gen(N)` completes
+/// on the GPU at `since + took` (`took >= step / 2`).
+///
+/// While GPU-bound, `graphics_submitted()` normally injects `Kept(N)` earlier at
+/// the 50% command-list mark of frame N+1. If the CPU stalls before reaching that
+/// mark, holding `Kept(N)` past `Gen_completed + step` (`since + took + step`)
+/// cannot improve pacing and only leaves the GPU idle until the stall clears.
+fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> Instant {
+    since + took + step
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -2399,6 +3071,9 @@ fn pacer() {
     loop {
         if let Some(p) = presenting.as_mut() {
             p.land();
+            if midframe_on() {
+                p.mid.drain_completed(&p.fence);
+            }
         }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
@@ -2407,6 +3082,8 @@ fn pacer() {
         // (`interval / (each + 1) - margin`), so the title's own picture
         // (`Kept`, queued at `interval * each / (each + 1)`) always stays
         // strictly ahead of its next present across 2x, 3x, and 4x.
+        // From 4x up, `anchor_deadlines` keeps `Kept` at its own time
+        // and fits the generated pictures before it.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -2415,11 +3092,29 @@ fn pacer() {
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
-            if made || took >= most {
+            let mid_armed = midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
+            if made || (!mid_armed && took >= most) {
                 p.anchor = None;
-                let shift = took.min(most);
-                for (at, _) in p.waiting.iter_mut() {
-                    *at += shift;
+                if mid_armed {
+                    let step = p.interval / (each + 1);
+                    if took < step / 2 {
+                        // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
+                        MIDFRAME_TARGET.store(0, Release);
+                        for (at, _) in p.waiting.iter_mut() {
+                            *at += took;
+                        }
+                    } else {
+                        // Deep GPU queue (GPU-bound): keep midframe injection armed so
+                        // `graphics_submitted` inserts `Kept` at the 50% GPU-work mark;
+                        // bound the fallback timer to `Gen_completed + step` so a CPU
+                        // hitch before the 50% mark never leaves the GPU sitting idle.
+                        let safety = midframe_safety_deadline(since, took, step);
+                        for (at, _) in p.waiting.iter_mut() {
+                            *at = safety;
+                        }
+                    }
+                } else {
+                    anchor_deadlines(&mut p.waiting, since, took.min(most));
                 }
             } else {
                 presenting = WAITING
@@ -2430,19 +3125,36 @@ fn pacer() {
             }
         }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let observing = midframe_on() && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
         presenting = match due {
+            None if observing => WAITING
+                .wait_timeout(presenting, Duration::from_micros(500))
+                .unwrap_or_else(|e| e.into_inner())
+                .0,
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let wait = if observing {
+                        (at - now).min(Duration::from_micros(500))
+                    } else {
+                        at - now
+                    };
+                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                        let before = p.sent;
                         p.show(host, shown);
+                        if midframe_on() {
+                            MIDFRAME_TARGET.store(0, Release);
+                            if p.sent > before {
+                                p.mid.push_observe(p.sent, false, false);
+                            }
+                        }
                     }
                     presenting
                 }
@@ -2520,6 +3232,9 @@ pub(crate) struct ForStreamline {
     pub render: [u32; 2],
     pub vectors_size: [u32; 2],
     projection: StreamlineProjection,
+    /// The title's camera of the frame and of the frame before it, when the
+    /// viewport record is the camera of the dispatch (#3838).
+    camera: Option<StreamlineCamera>,
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     reset: bool,
@@ -2527,6 +3242,104 @@ pub(crate) struct ForStreamline {
     vectors_jittered: bool,
     /// Held until a later present (the copies the tags name).
     pub keep: Box<dyn std::any::Any + Send>,
+}
+
+/// The title's camera of a frame given to Streamline, and of the frame given
+/// before it (`None`: none was, or that one had no camera).
+#[derive(Clone, Copy)]
+struct StreamlineCamera {
+    view: View,
+    earlier: Option<View>,
+}
+
+/// The camera of the last frame given to Streamline: `None` when the present
+/// before had no usable frame, `Some(None)` when its frame had no camera.
+static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
+
+/// `LARP_SLFG_NO_CAMERA=1`: Streamline's frame generation is given identity
+/// clip-to-clip transforms and a camera at the origin, as from #590 to
+/// v1.3.0-rc.1, whatever the title's camera is.
+fn streamline_without_camera() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_SLFG_NO_CAMERA");
+        if on {
+            tracing::info!("Streamline: the title's camera is not given to frame generation (LARP_SLFG_NO_CAMERA)");
+        }
+        on
+    })
+}
+
+/// The camera to give Streamline for a frame whose view is `now`, after a
+/// frame whose camera was `previous` (see [`SL_EARLIER`]); and whether the
+/// history must start anew: the first frame, or a change between the title's
+/// camera and none.
+fn streamline_camera(previous: Option<Option<View>>, now: Option<View>) -> (Option<StreamlineCamera>, bool) {
+    let anew = previous.map(|earlier| earlier.is_some()) != Some(now.is_some());
+    (now.map(|view| StreamlineCamera { view, earlier: previous.flatten() }), anew)
+}
+
+/// The camera part of Streamline's constants: the projection and its
+/// inverse, the two clip-to-clip transforms, the camera in the world, and
+/// near, far, field of view and aspect.
+struct StreamlineCameraConstants {
+    to_clip: [[f32; 4]; 4],
+    from_clip: [[f32; 4]; 4],
+    clip_to_prev_clip: [[f32; 4]; 4],
+    prev_clip_to_clip: [[f32; 4]; 4],
+    /// Right, up, forward and position.
+    axes: [[f32; 3]; 4],
+    near: f32,
+    far: f32,
+    fov: f32,
+    aspect: f32,
+}
+
+const IDENTITY: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+impl StreamlineCameraConstants {
+    /// With the title's camera: its projection and place in the world, and
+    /// the transforms between its clip space and the earlier frame's, as
+    /// larp's own DLSS frame generation gives NGX (`evaluate`). The title's
+    /// vectors include the camera's motion; DLSS-G still reprojects depth
+    /// with these, and with identities here every moving camera made what
+    /// stands still on screen (a driven car) flicker (#3838). Without a
+    /// camera, or without an earlier one: the dispatch's projection and
+    /// identities.
+    fn of(camera: Option<&StreamlineCamera>, projection: &StreamlineProjection) -> Self {
+        let fallback = Self {
+            to_clip: projection.to_clip,
+            from_clip: projection.from_clip,
+            clip_to_prev_clip: IDENTITY,
+            prev_clip_to_clip: IDENTITY,
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]],
+            near: projection.near,
+            far: projection.far,
+            fov: projection.fov,
+            aspect: projection.aspect,
+        };
+        let Some(camera) = camera else { return fallback };
+        let view = &camera.view;
+        let earlier = camera.earlier.as_ref().unwrap_or(view);
+        let with_camera = Self {
+            to_clip: single(&view.to_clip),
+            from_clip: single(&view.from_clip),
+            clip_to_prev_clip: single(&view.clip_to_clip_of(earlier)),
+            prev_clip_to_clip: single(&earlier.clip_to_clip_of(view)),
+            axes: view.axes(),
+            near: view.near,
+            far: view.far,
+            fov: view.fov,
+            aspect: view.aspect,
+        };
+        let finite = [with_camera.to_clip, with_camera.from_clip, with_camera.clip_to_prev_clip, with_camera.prev_clip_to_clip]
+            .iter()
+            .flatten()
+            .flatten()
+            .chain(with_camera.axes.iter().flatten())
+            .all(|v| v.is_finite());
+        if finite { with_camera } else { fallback }
+    }
 }
 
 struct StreamlineProjection {
@@ -2612,6 +3425,15 @@ fn streamline_projection_rejects_invalid_inputs() {
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
+    let frame = streamline_frame(enabled);
+    if frame.is_none() {
+        // No frame given: the next one has no earlier camera.
+        *held(&SL_EARLIER) = None;
+    }
+    frame
+}
+
+fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     let inputs = held(&SUBMITTED).take()?;
     if !enabled {
         return None;
@@ -2628,6 +3450,8 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         NO_CAMERA.fetch_add(1, Relaxed);
         return None;
     };
+    let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
+    let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
@@ -2635,9 +3459,10 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         render: inputs.render,
         vectors_size: inputs.vectors_size,
         projection,
+        camera,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset,
+        reset: inputs.reset || anew,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
@@ -2645,30 +3470,38 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
 }
 
 impl ForStreamline {
-    /// Leave camera motion to the title's vectors, as in Darner. Using the
-    /// title's clip-to-clip transforms here produced ghosting on object edges.
+    /// Whether the frame's constants are of the title's camera (else of the
+    /// dispatch's projection alone, with identity clip-to-clip transforms).
+    pub(crate) fn has_camera(&self) -> bool {
+        self.camera.is_some()
+    }
+
+    /// Streamline's common constants of the frame. The title's vectors
+    /// include the camera's motion (`camera_motion_included`); the camera
+    /// itself is the title's when there is one ([`StreamlineCameraConstants::of`]).
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
+        let [right, up, forward, at] = camera.axes;
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
-            camera_view_to_clip: self.projection.to_clip,
-            clip_to_camera_view: self.projection.from_clip,
-            clip_to_lens_clip: identity,
-            clip_to_prev_clip: identity,
-            prev_clip_to_clip: identity,
+            camera_view_to_clip: camera.to_clip,
+            clip_to_camera_view: camera.from_clip,
+            clip_to_lens_clip: IDENTITY,
+            clip_to_prev_clip: camera.clip_to_prev_clip,
+            prev_clip_to_clip: camera.prev_clip_to_clip,
             jitter_offset: self.jitter,
             mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
             camera_pinhole_offset: [0.0, 0.0],
-            camera_pos: [0.0, 0.0, 0.0],
-            camera_up: [0.0, 1.0, 0.0],
-            camera_right: [1.0, 0.0, 0.0],
-            camera_fwd: [0.0, 0.0, 1.0],
-            camera_near: self.projection.near,
-            camera_far: self.projection.far,
-            camera_fov: self.projection.fov,
-            camera_aspect_ratio: self.projection.aspect,
+            camera_pos: at,
+            camera_up: up,
+            camera_right: right,
+            camera_fwd: forward,
+            camera_near: camera.near,
+            camera_far: camera.far,
+            camera_fov: camera.fov,
+            camera_aspect_ratio: camera.aspect,
             motion_vectors_invalid_value: 0.0,
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
@@ -2683,8 +3516,120 @@ impl ForStreamline {
 }
 
 #[cfg(test)]
+mod streamline_camera_tests {
+    use super::{Camera, IDENTITY, StreamlineCameraConstants, StreamlineProjection, View, streamline_camera};
+
+    const NEAR: f32 = 0.2;
+    const FAR: f32 = 900.0;
+    const FOV_DEGREES: f32 = 60.0;
+
+    /// A camera at `at`, turned by `yaw` radians about its up axis; the
+    /// dispatch's depth inverted (its two planes swapped), as the title's.
+    fn view(at: [f32; 3], yaw: f32) -> View {
+        let (s, c) = yaw.sin_cos();
+        let camera = Camera {
+            matrix: [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [at[0], at[1], at[2], 1.0]],
+            near: NEAR,
+            far: FAR,
+            fov_degrees: FOV_DEGREES,
+            aspect: 16.0 / 9.0,
+        };
+        View::of_dispatch(&camera, [FAR, NEAR], FOV_DEGREES.to_radians(), true).expect("a camera")
+    }
+
+    fn projection() -> StreamlineProjection {
+        StreamlineProjection::new([FAR, NEAR], FOV_DEGREES.to_radians(), [1280, 720], true).unwrap()
+    }
+
+    /// A point of the world in a view's clip space, divided.
+    fn seen(view: &View, point: [f64; 3]) -> [f64; 3] {
+        let p = [point[0], point[1], point[2], 1.0];
+        let through = |m: &[[f64; 4]; 4], v: [f64; 4]| [0, 1, 2, 3].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum::<f64>());
+        let clip = through(&view.to_clip, through(&view.from_world, p));
+        [clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3]]
+    }
+
+    fn through(m: &[[f32; 4]; 4], v: [f64; 3]) -> [f64; 3] {
+        let p = [v[0], v[1], v[2], 1.0];
+        let out = [0, 1, 2, 3].map(|j| (0..4).map(|k| p[k] * f64::from(m[k][j])).sum::<f64>());
+        [out[0] / out[3], out[1] / out[3], out[2] / out[3]]
+    }
+
+    #[test]
+    fn a_moving_camera_gives_streamline_the_transform_between_its_two_frames() {
+        // #3838: a point at rest in the world, seen by a camera that moved
+        // and turned between two frames.
+        let (earlier, now) = (view([10.0, 2.0, 5.0], 0.10), view([10.6, 2.0, 4.1], 0.14));
+        let (camera, anew) = streamline_camera(Some(Some(earlier)), Some(now));
+        assert!(!anew);
+        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        assert_ne!(constants.clip_to_prev_clip, IDENTITY);
+        let point = [12.0, 3.0, -20.0];
+        let (was, is) = (seen(&earlier, point), seen(&now, point));
+        assert!(is[0].abs() < 1.0 && is[1].abs() < 1.0 && (0.0..1.0).contains(&is[2]), "the point is in view: {is:?}");
+        assert!((was[0] - is[0]).abs() > 0.01, "the point moved on screen");
+        for (got, want) in through(&constants.clip_to_prev_clip, is).into_iter().zip(was) {
+            assert!((got - want).abs() < 1e-3, "clip to earlier clip: {got} for {want}");
+        }
+        for (got, want) in through(&constants.prev_clip_to_clip, was).into_iter().zip(is) {
+            assert!((got - want).abs() < 1e-3, "earlier clip to clip: {got} for {want}");
+        }
+        // The camera in the world, looking down its negative third axis.
+        let [right, up, forward, at] = constants.axes;
+        assert_eq!(at, [10.6, 2.0, 4.1]);
+        assert_eq!(up, [0.0, 1.0, 0.0]);
+        assert!((right[0] - 0.14f32.cos()).abs() < 1e-6 && (forward[2] + 0.14f32.cos()).abs() < 1e-6);
+        assert_eq!(constants.to_clip[2][3], -1.0);
+        assert_eq!((constants.near, constants.far), (NEAR, FAR));
+    }
+
+    #[test]
+    fn a_camera_at_rest_gives_streamline_identities() {
+        let now = view([1.0, 2.0, 3.0], 0.5);
+        let (camera, anew) = streamline_camera(Some(Some(now)), Some(now));
+        assert!(!anew);
+        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        for (row, identity) in constants.clip_to_prev_clip.iter().zip(IDENTITY) {
+            for (got, want) in row.iter().zip(identity) {
+                assert!((got - want).abs() < 1e-4, "{:?}", constants.clip_to_prev_clip);
+            }
+        }
+    }
+
+    #[test]
+    fn streamline_history_starts_anew_when_the_camera_comes_or_goes() {
+        let now = view([0.0, 0.0, 0.0], 0.0);
+        // The first frame after none: no earlier camera, identities, anew.
+        let (camera, anew) = streamline_camera(None, Some(now));
+        assert!(anew && camera.is_some_and(|c| c.earlier.is_none()));
+        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        assert_eq!(constants.clip_to_prev_clip, IDENTITY);
+        assert_eq!(constants.prev_clip_to_clip, IDENTITY);
+        // The camera comes, and goes.
+        let (camera, anew) = streamline_camera(Some(None), Some(now));
+        assert!(anew && camera.is_some_and(|c| c.earlier.is_none()));
+        let (camera, anew) = streamline_camera(Some(Some(now)), None);
+        assert!(anew && camera.is_none());
+        // No camera on either frame: as before, nothing anew.
+        let (camera, anew) = streamline_camera(Some(None), None);
+        assert!(!anew && camera.is_none());
+    }
+
+    #[test]
+    fn streamline_without_a_camera_gets_the_dispatch_projection_and_identities() {
+        let projection = projection();
+        let constants = StreamlineCameraConstants::of(None, &projection);
+        assert_eq!(constants.clip_to_prev_clip, IDENTITY);
+        assert_eq!(constants.prev_clip_to_clip, IDENTITY);
+        assert_eq!(constants.to_clip, projection.to_clip);
+        assert_eq!(constants.from_clip, projection.from_clip);
+        assert_eq!(constants.axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]);
+    }
+}
+
+#[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, Instant, anchor_wait_cap, clamp_step, midframe_safety_deadline};
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
@@ -2721,6 +3666,19 @@ mod pacing_tests {
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
     }
+
+    #[test]
+    fn midframe_safety_deadline_matches_gen_completed_plus_step() {
+        let since = Instant::now();
+        let interval = Duration::from_millis(30);
+        let step = interval / 2; // 15 ms
+        // Borderline CPU/GPU case: Gen(N) finishes after 10 ms (took >= step/2).
+        // Safety deadline must be Gen_completed + step (25 ms), not 1.5 * interval (45 ms).
+        let took = Duration::from_millis(10);
+        let deadline = midframe_safety_deadline(since, took, step);
+        assert_eq!(deadline.duration_since(since), Duration::from_millis(25));
+        assert!(deadline < since + interval.mul_f32(1.5));
+    }
 }
 
 #[cfg(test)]
@@ -2753,5 +3711,60 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod midframe_tests {
+    use super::{Duration, Instant, Midframe};
+
+    #[test]
+    fn midframe_converges_when_kept_too_late_or_too_early() {
+        let mut mid = Midframe::new();
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, true, false);
+        // Simulate Kept consistently finishing too late (20 ms after Gen, 5 ms before next Gen).
+        for _ in 0..10 {
+            t += Duration::from_millis(20);
+            mid.record_gpu_completion(t, false, true);
+            t += Duration::from_millis(5);
+            mid.record_gpu_completion(t, true, false);
+        }
+        assert!(mid.split_frac < 0.35, "split_frac should move earlier when Kept lands late: {}", mid.split_frac);
+        assert!(mid.split_frac >= 0.10, "split_frac must stay clamped >= 0.10");
+
+        // Now simulate Kept consistently finishing too early (4 ms after Gen, 21 ms before next Gen).
+        let before = mid.split_frac;
+        for _ in 0..40 {
+            t += Duration::from_millis(4);
+            mid.record_gpu_completion(t, false, true);
+            t += Duration::from_millis(21);
+            mid.record_gpu_completion(t, true, false);
+        }
+        assert!(mid.split_frac > before + 0.30, "split_frac should move later when Kept lands early: {}", mid.split_frac);
+        assert!(mid.split_frac <= 0.90, "split_frac must stay clamped <= 0.90");
+    }
+
+    #[test]
+    fn midframe_ignores_timer_frames_for_split_adjustment() {
+        let mut mid = Midframe::new();
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, true, false);
+        for _ in 0..10 {
+            t += Duration::from_millis(22);
+            mid.record_gpu_completion(t, false, false);
+            t += Duration::from_millis(3);
+            mid.record_gpu_completion(t, true, false);
+        }
+        assert_eq!(mid.split_frac, 0.50, "non-injected timer frames must not alter split_frac");
+    }
+
+    #[test]
+    fn midframe_arms_only_for_2x_with_enough_lists() {
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(2, 1), 0, "tiny frames should not arm midframe");
+        assert_eq!(mid.arm_for_next_frame(200, 2), 0, "3x+ should stay on the existing pacer");
+        let target = mid.arm_for_next_frame(200, 1);
+        assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
     }
 }
