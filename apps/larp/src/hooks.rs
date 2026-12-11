@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -42,6 +42,12 @@ struct FenceDesc {
     context: usize,
     compare: usize,
 }
+
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour`. `fence::set()`
+/// wakes waiters immediately via `WakeByAddressAll`, so this ceiling only
+/// bounds recovery from an unexpected missed wake; 25 ms avoids 1 ms OS timer
+/// wakeups on every 16-35 ms GPU-bound frame.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
 
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
@@ -96,7 +102,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe { larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        let woken = unsafe {
+            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -160,19 +168,26 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
 
 /// Whether the title is in its mode without an audio output, as the last
 /// [`audio_output_mode`] saw it.
-static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AUDIO_NO_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+fn should_report_audio_change(last: &AtomicBool, no_output: bool, ending: bool) -> bool {
+    let was = last.swap(no_output, Ordering::Relaxed);
+    was != no_output && !ending
+}
 
 /// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
 /// gives up on an audio output, and when it has one again after that.
 unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
     // SAFETY: the thunk passes its saved registers.
     let on = unsafe { (*regs).rdx } & 0xFF != 0;
-    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was {
+    if !should_report_audio_change(&AUDIO_NO_OUTPUT, on, larp_hle::modules::lifecycle::title_ending()) {
+        return;
+    }
+    if on {
         tracing::warn!(
             "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
         );
-    } else if !on && was {
+    } else {
         tracing::info!("audio: the title has an output again");
     }
 }
@@ -458,15 +473,43 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
     }
+
+    #[test]
+    fn ui_pool_for_3840x1200_keeps_the_authored_and_virtual_hud_layouts() {
+        assert_eq!(ui_pool_bytes_for(3840, 1200), 102 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((6912, 2160), (3840, 1200)), 154 << 20);
+    }
+}
+
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::ALIAS_PAGES;
+
+    #[test]
+    fn alias_pool_count_survives_the_titles_32_bit_shift() {
+        // The page allocation does `mov ecx, count; shl ecx, 16` and then
+        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
+        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("count fits the title's 32-bit bytes");
+        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
+        // The most bytes of aliased resources at one step seen on Series X
+        // at 3840x2160 with every quality option at ultra (#4585).
+        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
+    }
 }
 
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The alias pool's pages given to the title in place of the console's:
+/// the most the title's count holds, since its page allocation turns the
+/// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
+/// pages are a reserved section never committed (`larp_hle`
+/// `alias_pool_pages`), so the count costs addresses, not memory. 2 GiB
+/// was not enough for Series X at 3840x2160 with every quality option at
+/// ultra: the placer (`+0x2473E20`) wanted 0x975D0000 bytes and broke at
+/// `+0x2473E88` on every start (#4585).
+const ALIAS_PAGES: u32 = 0xFFFF;
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -1312,12 +1355,13 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client or when `LARP_CARD_TIMES=1` sums
+/// GPU time by render phase: detours the title's call of a render phase in
+/// the image at `base`, if it is a build we have it for, so the zones of
+/// the card's time are grouped by the phase whose work they are. Call
+/// before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if !larp_hle::cardzones::on() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -2300,8 +2344,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`larp_hle::cardmem::texture_drop`), at least 0.
+/// rule), less the levels the texture detail or the streaming pressure asks
+/// for (`larp_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -2326,7 +2370,9 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::texture_drop())
+    // The player's texture detail, or the streaming pressure's thinning by
+    // distance where that asks for more (`larp_hle::cardmem::band_drop`).
+    band.saturating_sub(larp_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -3040,7 +3086,8 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fence_reached, map_upscaler_mode};
+    use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, should_report_audio_change};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -3048,6 +3095,27 @@ mod tests {
         assert!(!fence_reached(41, 42));
         assert!(fence_reached(1, u64::MAX - 1));
         assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
+
+    #[test]
+    fn fence_wait_timeout_avoids_1ms_timer_polling_and_stays_bounded() {
+        const {
+            assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
+            assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
+        }
+    }
+
+    #[test]
+    fn audio_output_changes_during_play_are_reported_once_and_shutdown_is_quiet() {
+        let no_output = AtomicBool::new(false);
+        assert!(!should_report_audio_change(&no_output, false, false));
+        assert!(should_report_audio_change(&no_output, true, false));
+        assert!(!should_report_audio_change(&no_output, true, false));
+        assert!(should_report_audio_change(&no_output, false, false));
+        assert!(!should_report_audio_change(&no_output, true, true));
+
+        let already_silent = AtomicBool::new(true);
+        assert!(!should_report_audio_change(&already_silent, false, true));
     }
 
     #[test]
